@@ -22,6 +22,8 @@ use std::sync::LazyLock;
 
 use digest::{FixedOutput, KeyInit};
 use wolfssl_wolfcrypt::aes::GCM;
+#[cfg(test)]
+use wolfssl_wolfcrypt::chacha20_poly1305::ChaCha20Poly1305;
 use wolfssl_wolfcrypt::hmac_mac::{HmacSha256, HmacSha384};
 use wolfssl_wolfcrypt::sha::{SHA256, SHA384};
 
@@ -48,6 +50,21 @@ pub const LEGACY_NAME: &[u8] = b"Noise_IKpsk2_SECP256R1_AesGcm_SHA256";
 /// name. It is the same name the Go implementation uses for this suite, so the
 /// two interoperate.
 pub const SHA384_NAME: &[u8] = b":P-256:HKDF-SHA-384:AEAD_AES_256_GCM";
+
+/// The handshake name of a suite whose AEAD is ChaCha20-Poly1305, which is the
+/// same name the Go implementation registers for its own tests.
+///
+/// It is `cfg(test)` rather than served, for two reasons that agree.
+/// ChaCha20-Poly1305 is not FIPS 140-3 approved, and what this design rests on
+/// is that a FIPS build does not contain a non-approved algorithm rather than
+/// declining to use one, so it has no place in a shipped binary. It also could
+/// not be served alongside the suites above even if it were approved: pairing
+/// ChaCha20-Poly1305 with SHA-384 frames messages of exactly the length the
+/// served SHA-384 suite frames, and
+/// `tests::the_chacha_suite_could_not_join_the_served_set` asserts that rather
+/// than leaving it a claim.
+#[cfg(test)]
+pub const CHACHA20_NAME: &[u8] = b":P-256:HKDF-SHA-384:AEAD_CHACHA20_POLY1305";
 
 /// The largest hash output any suite here produces, which is what a transcript
 /// buffer has to accommodate.
@@ -193,6 +210,48 @@ fn aes_gcm_open(
     let mut gcm = GCM::new().map_err(|_| WireGuardError::InvalidAeadTag)?;
     gcm.init(key).map_err(|_| WireGuardError::InvalidAeadTag)?;
     gcm.decrypt(body, dst, n, aad, tag)
+        .map_err(|_| WireGuardError::InvalidAeadTag)?;
+    Ok(())
+}
+
+/// Encrypts in place with ChaCha20-Poly1305, appending the tag.
+///
+/// Its nonce is 12 bytes where AES-GCM's is 16, and there is no 16 byte variant
+/// to fall back on, which is what makes `aead_nonce_len` load bearing rather
+/// than a field every suite happens to agree on.
+#[cfg(test)]
+fn chacha20_poly1305_seal(
+    nonce_len: usize,
+    dst: &mut [u8],
+    key: &[u8],
+    counter: u64,
+    plaintext: &[u8],
+    aad: &[u8],
+) {
+    let n = nonce(counter);
+    let n = &n[..nonce_len];
+    let (cipher_out, tag_out) = dst.split_at_mut(plaintext.len());
+    ChaCha20Poly1305::encrypt(key, n, aad, plaintext, cipher_out, tag_out)
+        .expect("chacha20-poly1305 encryption does not fail on valid lengths");
+}
+
+/// Authenticates and decrypts ChaCha20-Poly1305, where `data` carries the tag.
+#[cfg(test)]
+fn chacha20_poly1305_open(
+    nonce_len: usize,
+    dst: &mut [u8],
+    key: &[u8],
+    counter: u64,
+    data: &[u8],
+    aad: &[u8],
+) -> Result<(), WireGuardError> {
+    if data.len() < ChaCha20Poly1305::AUTH_TAG_SIZE {
+        return Err(WireGuardError::InvalidAeadTag);
+    }
+    let n = nonce(counter);
+    let n = &n[..nonce_len];
+    let (body, tag) = data.split_at(data.len() - ChaCha20Poly1305::AUTH_TAG_SIZE);
+    ChaCha20Poly1305::decrypt(key, n, aad, body, tag, dst)
         .map_err(|_| WireGuardError::InvalidAeadTag)?;
     Ok(())
 }
@@ -399,6 +458,27 @@ pub static SHA384: LazyLock<Suite> = LazyLock::new(|| {
     )
 });
 
+/// A suite whose AEAD is neither the deployed one nor the same cipher under
+/// another name, used to prove that the AEAD a handshake runs under really is
+/// read off its suite.
+///
+/// It differs from [`SHA384`] in the AEAD alone, so anything that behaves
+/// differently between the two is the AEAD dispatch and nothing else.
+#[cfg(test)]
+pub static CHACHA20: LazyLock<Suite> = LazyLock::new(|| {
+    Suite::new(
+        CHACHA20_NAME,
+        hash2_with::<SHA384>,
+        mac_with::<HmacSha384>,
+        65,
+        ChaCha20Poly1305::AUTH_TAG_SIZE,
+        ChaCha20Poly1305::IV_SIZE,
+        ChaCha20Poly1305::KEYSIZE,
+        chacha20_poly1305_seal,
+        chacha20_poly1305_open,
+    )
+});
+
 /// The suites this build can resolve.
 ///
 /// A build that does not list a suite cannot speak it, which is the property
@@ -551,5 +631,177 @@ mod tests {
         assert_eq!(by_name(LEGACY_NAME).map(|s| s.hash_len), Some(32));
         assert_eq!(by_name(SHA384_NAME).map(|s| s.hash_len), Some(48));
         assert!(by_name(b"Noise_IKpsk2_nonsense").is_none());
+    }
+
+    /* The AEAD vectors below are the oracle for the two ciphers, and they are
+     * not this code's output. They were computed once with pyca/cryptography
+     * 41.0.7, which has no wolfSSL in it, over the nonce layout the data path
+     * actually builds: a nonce of the AEAD's own length, zero except for the
+     * counter at offset 4, little endian. A seal that reproduces them is
+     * running the cipher its suite names, under the nonce this protocol
+     * specifies, rather than some other cipher that also returns 44 bytes. */
+
+    /// Key for the AEAD vectors. Both ciphers take 256 bits.
+    const KAT_KEY: [u8; 32] = [
+        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E,
+        0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D,
+        0x5E, 0x5F,
+    ];
+
+    /// Plaintext for the AEAD vectors, 28 bytes, so the sealed output is 44.
+    const KAT_PLAINTEXT: &[u8] = b"wolfGuard runtime multisuite";
+
+    /// A counter with every one of its eight bytes distinct, so a vector fails
+    /// if the counter is placed at the wrong offset or in the wrong byte order.
+    const KAT_COUNTER: u64 = 0x0123_4567_89AB_CDEF;
+
+    /// ChaCha20-Poly1305 over `KAT_PLAINTEXT` with no additional data, which is
+    /// the data path's shape.
+    const KAT_CHACHA_NO_AAD: [u8; 44] = [
+        0xC8, 0xBB, 0x34, 0x31, 0x2E, 0x82, 0xF9, 0x1A, 0xA4, 0xEC, 0x9B, 0x79, 0x12, 0x36, 0xB7,
+        0xBD, 0xFD, 0xD8, 0x1C, 0xCF, 0x38, 0x87, 0x9A, 0x75, 0x2A, 0xB2, 0xEB, 0xA8, 0x56, 0x5A,
+        0x87, 0x57, 0xEA, 0x29, 0x85, 0x1F, 0x76, 0xE6, 0xFB, 0x1E, 0xF0, 0x75, 0x44, 0xFB,
+    ];
+
+    /// ChaCha20-Poly1305 at counter zero with 48 bytes of additional data,
+    /// which is the handshake's shape: the transcript hash is the aad, and
+    /// under SHA-384 it is 48 bytes wide.
+    const KAT_CHACHA_WITH_AAD: [u8; 44] = [
+        0xF1, 0x71, 0x5A, 0xE4, 0xA3, 0x24, 0xC6, 0x3C, 0xB1, 0x3D, 0x66, 0x20, 0x9B, 0x2B, 0x93,
+        0x07, 0x8F, 0x67, 0x7D, 0x92, 0x79, 0x56, 0xDE, 0x95, 0x03, 0x71, 0xBF, 0xED, 0xE0, 0x46,
+        0x87, 0x74, 0x77, 0x6C, 0x0C, 0x13, 0x87, 0x65, 0xEF, 0x6B, 0xC9, 0x8E, 0xAF, 0x9D,
+    ];
+
+    /// AES-256-GCM over the same plaintext and counter with the same key, under
+    /// the 16 byte nonce deployed wolfGuard uses. This is the control: it pins
+    /// the deployed data format, and it is what the ChaCha vector has to differ
+    /// from for the dispatch to mean anything.
+    const KAT_AES_GCM_NO_AAD: [u8; 44] = [
+        0x28, 0xF9, 0x96, 0xF6, 0x64, 0xB8, 0xD9, 0x2F, 0x6D, 0x68, 0x6B, 0xBE, 0x4E, 0x6B, 0x82,
+        0xB2, 0x34, 0xE9, 0xE0, 0xAD, 0xC2, 0x85, 0x3B, 0xB9, 0x6A, 0x16, 0xD1, 0x7E, 0xC7, 0xAD,
+        0x6B, 0xB2, 0x6F, 0x63, 0x6B, 0xED, 0xE8, 0xE9, 0x36, 0x19, 0xCA, 0xAC, 0xBE, 0x34,
+    ];
+
+    /// The 48 bytes of additional data `KAT_CHACHA_WITH_AAD` was computed over.
+    fn kat_aad() -> Vec<u8> {
+        (0x80u8..0xB0).collect()
+    }
+
+    /// The suite's ChaCha20-Poly1305 has to agree with an implementation that
+    /// shares no code with it, or the suite is running some other cipher.
+    #[test]
+    fn the_chacha_aead_matches_an_external_vector() {
+        let mut sealed = [0u8; 44];
+        CHACHA20.seal(&mut sealed, &KAT_KEY, KAT_COUNTER, KAT_PLAINTEXT, &[]);
+        assert_eq!(
+            sealed, KAT_CHACHA_NO_AAD,
+            "the suite's chacha20-poly1305 disagrees with the external vector"
+        );
+
+        let aad = kat_aad();
+        assert_eq!(aad.len(), 48, "the handshake aad is a SHA-384 transcript");
+        let mut sealed = [0u8; 44];
+        CHACHA20.seal(&mut sealed, &KAT_KEY, 0, KAT_PLAINTEXT, &aad);
+        assert_eq!(
+            sealed, KAT_CHACHA_WITH_AAD,
+            "the suite's chacha20-poly1305 disagrees over additional data"
+        );
+
+        let mut opened = [0u8; 28];
+        CHACHA20
+            .open(&mut opened, &KAT_KEY, 0, &KAT_CHACHA_WITH_AAD, &aad)
+            .expect("the suite could not open its own sealed vector");
+        assert_eq!(&opened[..], KAT_PLAINTEXT);
+    }
+
+    /// The deployed AEAD against the same oracle, which is what makes the
+    /// comparison above a comparison rather than one measurement.
+    #[test]
+    fn the_deployed_aead_matches_an_external_vector() {
+        let mut sealed = [0u8; 44];
+        LEGACY.seal(&mut sealed, &KAT_KEY, KAT_COUNTER, KAT_PLAINTEXT, &[]);
+        assert_eq!(
+            sealed, KAT_AES_GCM_NO_AAD,
+            "the deployed suite's aes-256-gcm disagrees with the external vector"
+        );
+        assert_ne!(
+            KAT_AES_GCM_NO_AAD, KAT_CHACHA_NO_AAD,
+            "the two vectors are equal, so neither proves which cipher ran"
+        );
+    }
+
+    /// Opening has to fail when the counter moves, or the nonce is decoration
+    /// and the counter is not reaching the cipher.
+    #[test]
+    fn the_chacha_aead_rejects_a_moved_counter() {
+        let mut opened = [0u8; 28];
+        assert!(
+            CHACHA20
+                .open(
+                    &mut opened,
+                    &KAT_KEY,
+                    KAT_COUNTER + 1,
+                    &KAT_CHACHA_NO_AAD,
+                    &[]
+                )
+                .is_err(),
+            "a sealed message opened under the wrong counter"
+        );
+        assert!(
+            CHACHA20
+                .open(&mut opened, &KAT_KEY, KAT_COUNTER, &KAT_CHACHA_NO_AAD, &[])
+                .is_ok(),
+            "the same message did not open under the right counter either, so the test above proves nothing"
+        );
+    }
+
+    /// The nonce length is the whole difference between these two suites, which
+    /// is why it is a suite property.
+    #[test]
+    fn the_aeads_differ_in_nonce_length_alone() {
+        assert_eq!(LEGACY.aead_nonce_len, 16);
+        assert_eq!(SHA384.aead_nonce_len, 16);
+        assert_eq!(CHACHA20.aead_nonce_len, 12);
+        assert!(
+            CHACHA20.aead_nonce_len <= MAX_AEAD_NONCE_LEN,
+            "a nonce longer than the buffer the data path builds"
+        );
+        /* Same key, same tag, same hash: a suite that behaves differently from
+         * SHA384 is differing in its AEAD and in nothing else. */
+        assert_eq!(CHACHA20.aead_key_len, SHA384.aead_key_len);
+        assert_eq!(CHACHA20.aead_overhead, SHA384.aead_overhead);
+        assert_eq!(CHACHA20.hash_len, SHA384.hash_len);
+        assert_eq!(
+            CHACHA20.initial_hash.as_slice(),
+            SHA384.hash(SHA384.hash(CHACHA20_NAME, &[]).as_slice(), IDENTIFIER)
+                .as_slice(),
+            "the opening transcript does not follow from this suite's own name"
+        );
+        assert_ne!(
+            CHACHA20.initial_chain_key.as_slice(),
+            SHA384.initial_chain_key.as_slice(),
+            "two suites with different names share an opening state"
+        );
+    }
+
+    /// Why this suite is not served: length routing could not tell it from the
+    /// SHA-384 suite that is.
+    ///
+    /// This is the cost of routing on length, stated as an assertion rather
+    /// than a caveat. A third served suite needs a third message length, and
+    /// with the public key and the tag fixed by P-256 and by every candidate
+    /// AEAD's 16 byte tag, the hash is the only term left to vary.
+    #[test]
+    fn the_chacha_suite_could_not_join_the_served_set() {
+        assert_eq!(CHACHA20.initiation_len(), SHA384.initiation_len());
+        assert_eq!(CHACHA20.response_len(), SHA384.response_len());
+        assert!(
+            by_name(CHACHA20_NAME).is_none(),
+            "a suite this build does not serve resolved by name"
+        );
+        assert!(
+            all().iter().all(|s| s.name() != CHACHA20_NAME),
+            "a non-approved algorithm reached the served set"
+        );
     }
 }

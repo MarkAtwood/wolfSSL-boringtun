@@ -345,4 +345,200 @@ mod tests {
         assert!(c.mark_did_receive(N_BITS * 3 + 71).is_err());
         assert!(c.mark_did_receive(N_BITS * 3 + 72).is_err());
     }
+
+    use crate::noise::suite;
+    use std::convert::TryInto;
+
+    /// Two sessions facing each other under one suite, keyed from
+    /// hash-length derivation output the way a finished handshake keys them.
+    fn facing_sessions(suite: &'static Suite) -> (Session, Session) {
+        /* 48 bytes, a SHA-384 KDF output, of which the session takes the
+         * leading aead_key_len. Passing exactly 32 would hide a session that
+         * assumed the key was the whole output. */
+        let one: Vec<u8> = (0u8..48).collect();
+        let two: Vec<u8> = (48u8..96).collect();
+        (
+            Session::new(suite, 1, 2, &one, &two),
+            Session::new(suite, 2, 1, &two, &one),
+        )
+    }
+
+    /// Seals one packet and returns the wire bytes.
+    fn seal_one(sender: &Session, payload: &[u8]) -> Vec<u8> {
+        let mut wire = vec![0u8; DATA_OFFSET + payload.len() + 32];
+        let n = sender.format_packet_data(payload, &mut wire).len();
+        wire.truncate(n);
+        wire
+    }
+
+    /// Opens wire bytes with the receiver, parsing the data header the way the
+    /// receive path parses it.
+    fn open_one(receiver: &Session, wire: &[u8]) -> Result<Vec<u8>, WireGuardError> {
+        let packet = PacketData {
+            receiver_idx: u32::from_le_bytes(wire[4..8].try_into().unwrap()),
+            counter: u64::from_le_bytes(wire[8..16].try_into().unwrap()),
+            encrypted_encapsulated_packet: &wire[DATA_OFFSET..],
+        };
+        let mut out = vec![0u8; wire.len()];
+        let n = receiver.receive_packet_data(packet, &mut out)?.len();
+        out.truncate(n);
+        Ok(out)
+    }
+
+    /// The data phase has to carry traffic under a suite whose AEAD is not the
+    /// deployed one, with a nonce of a different length.
+    ///
+    /// The handshake being agile buys nothing if the transport then encrypts
+    /// every suite's traffic with the one cipher the code was written around,
+    /// which is what this asserts is no longer the case.
+    #[test]
+    fn the_data_phase_runs_under_the_suites_own_aead() {
+        let payload = b"a packet the data phase has to carry intact";
+
+        for suite in [&*suite::LEGACY, &*suite::SHA384, &*suite::CHACHA20] {
+            let (a, b) = facing_sessions(suite);
+            let wire = seal_one(&a, payload);
+            assert_eq!(
+                wire.len(),
+                DATA_OFFSET + payload.len() + suite.aead_overhead,
+                "{:?} framed a data packet of the wrong length",
+                suite
+            );
+            assert_eq!(
+                open_one(&b, &wire).expect("the peer could not open the packet"),
+                payload,
+                "{:?} did not round trip a data packet",
+                suite
+            );
+
+            /* The other direction too, since the two keys are different and a
+             * session that mixed them up would still pass one way. */
+            let wire = seal_one(&b, payload);
+            assert_eq!(
+                open_one(&a, &wire).expect("the peer could not open the reply"),
+                payload
+            );
+        }
+    }
+
+    /// A keepalive is an empty payload, and the shorter AEAD path some ciphers
+    /// take for small records is reached by exactly that.
+    #[test]
+    fn the_data_phase_carries_an_empty_payload() {
+        for suite in [&*suite::LEGACY, &*suite::CHACHA20] {
+            let (a, b) = facing_sessions(suite);
+            let wire = seal_one(&a, &[]);
+            assert_eq!(wire.len(), DATA_OFFSET + suite.aead_overhead);
+            assert!(
+                open_one(&b, &wire)
+                    .expect("the peer could not open a keepalive")
+                    .is_empty()
+            );
+        }
+    }
+
+    /// Sessions under two suites are not interchangeable.
+    ///
+    /// These two suites agree in every length, so the packets are the same size
+    /// and the receiver has nothing to go on but the key, the nonce and the
+    /// cipher. Which cipher actually ran is settled by
+    /// `the_data_phase_ciphertext_matches_an_external_vector`; what this adds is
+    /// that a peer moved to another suite cannot read the traffic.
+    #[test]
+    fn a_suites_traffic_does_not_open_under_another_suite() {
+        let payload = b"traffic sealed under one suite";
+        let (chacha_sender, _) = facing_sessions(&suite::CHACHA20);
+        let (_, aes_receiver) = facing_sessions(&suite::SHA384);
+
+        let wire = seal_one(&chacha_sender, payload);
+        let aes_wire = seal_one(&facing_sessions(&suite::SHA384).0, payload);
+        assert_eq!(
+            wire.len(),
+            aes_wire.len(),
+            "the two suites frame different lengths, so this proves nothing"
+        );
+        assert_ne!(
+            wire, aes_wire,
+            "both suites produced the same ciphertext from the same keys"
+        );
+
+        assert!(
+            matches!(
+                open_one(&aes_receiver, &wire),
+                Err(WireGuardError::InvalidAeadTag)
+            ),
+            "chacha20-poly1305 traffic opened under an aes-gcm session"
+        );
+    }
+
+    /* The vectors below were computed once with pyca/cryptography 41.0.7, over
+     * the first packet a session sends: counter zero, no additional data, and
+     * a nonce of the AEAD's own length carrying that counter at offset 4. They
+     * are the data phase's own output rather than the primitive's, so they pin
+     * the whole path from a session's key to the bytes on the wire. */
+
+    /// A 48 byte key-derivation output whose leading 32 bytes are the AEAD key.
+    ///
+    /// The trailing bytes are deliberately not key material: a session that
+    /// took the trailing 32 bytes instead of the leading ones, which is the
+    /// other way to read a 48 byte derivation output, would key with 0xFF and
+    /// miss the vector.
+    fn kat_session_key() -> Vec<u8> {
+        let mut k: Vec<u8> = (0x40u8..0x60).collect();
+        k.extend_from_slice(&[0xFF; 16]);
+        k
+    }
+
+    /// Plaintext for the data phase vectors.
+    const KAT_PAYLOAD: &[u8] = b"wolfGuard runtime multisuite";
+
+    /// The first ChaCha20-Poly1305 data packet's payload, sealed.
+    const KAT_CHACHA_PACKET: [u8; 44] = [
+        0xF1, 0x71, 0x5A, 0xE4, 0xA3, 0x24, 0xC6, 0x3C, 0xB1, 0x3D, 0x66, 0x20, 0x9B, 0x2B, 0x93,
+        0x07, 0x8F, 0x67, 0x7D, 0x92, 0x79, 0x56, 0xDE, 0x95, 0x03, 0x71, 0xBF, 0xED, 0x16, 0x70,
+        0xAF, 0x96, 0xB4, 0x33, 0x5C, 0x26, 0x36, 0x7B, 0x7D, 0xCC, 0x18, 0xA3, 0x89, 0xD2,
+    ];
+
+    /// The same packet under the deployed suite, which is the format every
+    /// peer in the field already speaks.
+    const KAT_AES_GCM_PACKET: [u8; 44] = [
+        0x72, 0x7D, 0x2F, 0x62, 0xBF, 0x23, 0xA0, 0xA3, 0x41, 0x44, 0x56, 0xA8, 0xA0, 0x0C, 0xDF,
+        0x59, 0xA7, 0x4F, 0x2E, 0xBA, 0x48, 0x4C, 0xD5, 0xB7, 0x6F, 0xE4, 0x84, 0xCB, 0xA7, 0x5C,
+        0xD7, 0xC0, 0x5C, 0x3D, 0x75, 0x3B, 0x87, 0xE9, 0x95, 0x6A, 0xF7, 0x40, 0xF0, 0x7E,
+    ];
+
+    /// The bytes a session puts on the wire have to be the cipher its suite
+    /// names, byte for byte, against an implementation that shares no code with
+    /// this one.
+    ///
+    /// This is what a round trip cannot show: both ends of a round trip run the
+    /// same code, so a data phase that called one cipher under every suite's
+    /// name would round trip perfectly. The deployed vector is the other half
+    /// of it, pinning the format already in the field.
+    #[test]
+    fn the_data_phase_ciphertext_matches_an_external_vector() {
+        let key = kat_session_key();
+        for (suite, expected) in [
+            (&*suite::CHACHA20, &KAT_CHACHA_PACKET),
+            (&*suite::LEGACY, &KAT_AES_GCM_PACKET),
+        ] {
+            let sender = Session::new(suite, 1, 2, &key, &key);
+            let wire = seal_one(&sender, KAT_PAYLOAD);
+            assert_eq!(
+                u64::from_le_bytes(wire[8..16].try_into().unwrap()),
+                0,
+                "the first packet a session sends is not at counter zero"
+            );
+            assert_eq!(
+                &wire[DATA_OFFSET..],
+                &expected[..],
+                "{:?} put bytes on the wire that the external vector does not agree with",
+                suite
+            );
+        }
+        assert_ne!(
+            KAT_CHACHA_PACKET, KAT_AES_GCM_PACKET,
+            "the two vectors are equal, so neither says which cipher ran"
+        );
+    }
 }
