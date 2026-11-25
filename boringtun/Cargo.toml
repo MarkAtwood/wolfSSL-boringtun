@@ -39,7 +39,19 @@ jni = { version = "0.19.0", optional = true }
 mock_instant = { version = "0.3", optional = true }
 socket2 = { version = "0.4.7", features = ["all"], optional = true }
 thiserror = { version = "1", optional = true }
-wolfssl-wolfcrypt = { path = "/home/josh/work/wolfssl/wrapper/rust/wolfssl-wolfcrypt", features = ["digest", "mac"] }
+# Path dependency on the wolfcrypt wrapper, which ships inside the wolfSSL
+# source tree rather than on crates.io. The path is relative, so this expects a
+# wolfSSL checkout beside this repository:
+#
+#   <parent>/wolfGuard-boringtun   <- this repository
+#   <parent>/wolfssl               <- https://github.com/wolfSSL/wolfssl
+#
+# The crate's build script locates the C library relative to its own directory
+# inside that checkout, so the wolfSSL tree has to be built. To build against
+# an installed wolfSSL instead, set WOLFSSL_PREFIX. For a checkout somewhere
+# else entirely, override the path in .cargo/config.toml rather than editing
+# this line, so the override stays out of the commit.
+wolfssl-wolfcrypt = { path = "../../wolfssl/wrapper/rust/wolfssl-wolfcrypt", features = ["digest", "mac"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.25", default-features = false, features = [
