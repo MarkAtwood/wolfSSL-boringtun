@@ -4,17 +4,17 @@
 use super::{HandshakeInit, HandshakeResponse, PacketCookieReply};
 use crate::noise::errors::WireGuardError;
 use crate::noise::session::Session;
+use crate::noise::suite::{self, Digest, Suite};
 #[cfg(not(feature = "mock-instant"))]
 use crate::sleepyinstant::Instant;
+use digest::{FixedOutput, KeyInit};
 use crate::x25519;
-use digest::{Digest, FixedOutput, KeyInit};
 use std::convert::TryInto;
 use std::time::{Duration, SystemTime};
 use wolfssl_wolfcrypt::aes::GCM;
 use wolfssl_wolfcrypt::ecc::ECC;
 use wolfssl_wolfcrypt::hmac_mac::HmacSha256;
 use wolfssl_wolfcrypt::random::RNG;
-use wolfssl_wolfcrypt::sha::SHA256;
 
 #[cfg(feature = "mock-instant")]
 use mock_instant::Instant;
@@ -24,62 +24,44 @@ pub(crate) const LABEL_COOKIE: &[u8; 8] = b"cookie--";
 pub(crate) const PRIVATE_KEY_LEN: usize = 32;
 pub(crate) const PUBLIC_KEY_LEN: usize = 65;
 pub(crate) const TIMESTAMP_LEN: usize = 12;
-pub(crate) const HASH_LEN: usize = SHA256::DIGEST_SIZE;
 pub(crate) const SHARED_SECRET_KEY_LEN: usize = 32;
 
-// CONSTRUCTION = "Noise_IKpsk2_SECP256R1_AesGcm_SHA256"
-// initiator.chaining_key = HASH(CONSTRUCTION)
-const INITIAL_CHAIN_KEY: [u8; HASH_LEN] = [
-    0x08, 0x2D, 0xAF, 0xE0, 0xB1, 0x9F, 0xEE, 0x70,
-    0x6A, 0x69, 0xF2, 0xB9, 0x5C, 0xA6, 0xE1, 0x36,
-    0x9F, 0xAB, 0xD5, 0x36, 0x5F, 0x0E, 0x91, 0x62,
-    0x25, 0x74, 0x73, 0x5B, 0x7F, 0x24, 0xBE, 0x48,
-];
+/// The AEAD key the key-derivation output yields for this suite.
+///
+/// The derivation produces a full hash output, which is longer than the AEAD
+/// key for any suite whose hash is wider than the key. Taking the leading bytes
+/// is exactly what HKDF-Expand produces for that output length, not a
+/// truncation invented here: driving AES-256 with a 48 byte key is simply
+/// refused by the cipher.
+fn aead_key<'k>(suite: &Suite, derived: &'k [u8]) -> &'k [u8] {
+    &derived[..suite.aead_key_len]
+}
 
-// IDENTIFIER = "WolfGuard v1 info@wolfssl.com"
-// initiator.chaining_hash = HASH(initiator.chaining_key || IDENTIFIER)
-const INITIAL_CHAIN_HASH: [u8; HASH_LEN] = [
-    0x05, 0xB6, 0x88, 0xC3, 0xB9, 0x6E, 0xC7, 0x79,
-    0x40, 0x77, 0x80, 0xBA, 0xEC, 0xBF, 0x19, 0x8E,
-    0x39, 0xA1, 0x3D, 0x2C, 0x42, 0x74, 0x45, 0xEF,
-    0x28, 0x39, 0xCB, 0x5E, 0x21, 0x1B, 0x6A, 0x00,
-];
-
-#[inline]
-pub(crate) fn sha256_hash(data1: &[u8], data2: &[u8]) -> [u8; 32] {
-    let mut hash = SHA256::default();
-    Digest::update(&mut hash, data1);
-    Digest::update(&mut hash, data2);
-    hash.finalize().into()
+/// Copies a wire public key into a key-sized array.
+///
+/// The parsed message hands over a slice, because its length is the suite's.
+/// Key material is still held in fixed arrays: a device has one static key
+/// pair, so every suite it can serve is on that key's curve and the public key
+/// length does not vary across them. See the key-exchange-is-identity boundary
+/// in DESIGN-2026-runtime-multisuite.md.
+fn copy_public_key(src: &[u8]) -> [u8; PUBLIC_KEY_LEN] {
+    let mut out = [0u8; PUBLIC_KEY_LEN];
+    assert_eq!(
+        src.len(),
+        PUBLIC_KEY_LEN,
+        "a suite on another curve would need a different static identity"
+    );
+    out.copy_from_slice(src);
+    out
 }
 
 #[inline]
-/// HMAC-SHA256
-fn sha256_hmac(key: &[u8], data1: &[u8]) -> [u8; 32] {
-    let mut hmac = HmacSha256::new_from_slice(key).unwrap();
-    digest::Update::update(&mut hmac, data1);
-    hmac.finalize_fixed().into()
-}
-
-#[inline]
-/// Like sha256_hmac, but chain data1 and data2 together
-fn sha256_hmac2(key: &[u8], data1: &[u8], data2: &[u8]) -> [u8; 32] {
-    let mut hmac = HmacSha256::new_from_slice(key).unwrap();
-    digest::Update::update(&mut hmac, data1);
-    digest::Update::update(&mut hmac, data2);
-    hmac.finalize_fixed().into()
-}
-
-#[inline]
-/// 32-byte MAC using HMAC-SHA256
-pub(crate) fn hmac_sha256_mac_32(key: &[u8], data1: &[u8]) -> [u8; 32] {
-    let mut hmac = HmacSha256::new_from_slice(key).unwrap();
-    digest::Update::update(&mut hmac, data1);
-    hmac.finalize_fixed().into()
-}
-
-#[inline]
-/// 32-byte MAC using HMAC-SHA256 with two data inputs chained
+/// 32-byte MAC using HMAC-SHA256 with two data inputs chained.
+///
+/// Deliberately not a suite primitive. It computes a device's own cookie from
+/// its own secret, a value that never leaves this device and is never derived
+/// by a peer, so it has no interoperability requirement and no suite to agree
+/// with.
 pub(crate) fn hmac_sha256_mac_32_2(key: &[u8], data1: &[u8], data2: &[u8]) -> [u8; 32] {
     let mut hmac = HmacSha256::new_from_slice(key).unwrap();
     digest::Update::update(&mut hmac, data1);
@@ -97,15 +79,7 @@ pub(crate) fn hmac_sha256_mac_16(key: &[u8], data1: &[u8]) -> [u8; 16] {
     hash
 }
 
-#[inline]
-/// This wrapper involves an extra copy and MAY BE SLOWER
-fn aead_aes_gcm_seal(ciphertext: &mut [u8], key: &[u8], counter: u64, data: &[u8], aad: &[u8]) {
-    let mut nonce: [u8; 16] = [0; 16];
-    nonce[4..12].copy_from_slice(&counter.to_le_bytes());
-
-    aead_aes_gcm_seal_inner(ciphertext, key, nonce, data, aad)
-}
-
+#[cfg(test)]
 #[inline]
 fn aead_aes_gcm_seal_inner(
     ciphertext: &mut [u8],
@@ -118,25 +92,6 @@ fn aead_aes_gcm_seal_inner(
     let mut gcm = GCM::new().unwrap();
     gcm.init(key).unwrap();
     gcm.encrypt(data, cipher_out, &nonce, aad, tag_out).unwrap();
-}
-
-#[inline]
-/// This wrapper involves an extra copy and MAY BE SLOWER
-fn aead_aes_gcm_open(
-    buffer: &mut [u8],
-    key: &[u8],
-    counter: u64,
-    data: &[u8],
-    aad: &[u8],
-) -> Result<(), WireGuardError> {
-    let mut nonce: [u8; 16] = [0; 16];
-    nonce[4..12].copy_from_slice(&counter.to_le_bytes());
-
-    let mut gcm = GCM::new().map_err(|_| WireGuardError::InvalidAeadTag)?;
-    gcm.init(key).map_err(|_| WireGuardError::InvalidAeadTag)?;
-    gcm.decrypt(&data[..data.len()-16], buffer, &nonce, aad, &data[data.len()-16..])
-        .map_err(|_| WireGuardError::InvalidAeadTag)?;
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -219,8 +174,9 @@ struct NoiseParams {
     peer_static_public: [u8; PUBLIC_KEY_LEN],
     /// A shared key = DH(static_private, peer_static_public)
     static_shared: [u8; SHARED_SECRET_KEY_LEN],
-    /// A pre-computation of HASH("mac1----", peer_static_public) for this peer
-    sending_mac1_key: [u8; HASH_LEN],
+    /// A pre-computation of HASH("mac1----", peer_static_public) for this peer,
+    /// which is a hash output and so is the suite's hash length
+    sending_mac1_key: Digest,
     /// An optional preshared key
     preshared_key: Option<[u8; SHARED_SECRET_KEY_LEN]>,
 }
@@ -232,7 +188,7 @@ impl std::fmt::Debug for NoiseParams {
             .field("static_private", &"<redacted>")
             .field("peer_static_public", &self.peer_static_public)
             .field("static_shared", &"<redacted>")
-            .field("sending_mac1_key", &self.sending_mac1_key)
+            .field("sending_mac1_key", &self.sending_mac1_key.as_slice())
             .field("preshared_key", &self.preshared_key)
             .finish()
     }
@@ -240,8 +196,8 @@ impl std::fmt::Debug for NoiseParams {
 
 struct HandshakeInitSentState {
     local_index: u32,
-    hash: [u8; HASH_LEN],
-    chaining_key: [u8; HASH_LEN],
+    hash: Digest,
+    chaining_key: Digest,
     ephemeral_private: [u8; PRIVATE_KEY_LEN],
     time_sent: Instant,
 }
@@ -250,8 +206,8 @@ impl std::fmt::Debug for HandshakeInitSentState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HandshakeInitSentState")
             .field("local_index", &self.local_index)
-            .field("hash", &self.hash)
-            .field("chaining_key", &self.chaining_key)
+            .field("hash", &self.hash.as_slice())
+            .field("chaining_key", &self.chaining_key.as_slice())
             .field("ephemeral_private", &"<redacted>")
             .field("time_sent", &self.time_sent)
             .finish()
@@ -266,8 +222,8 @@ enum HandshakeState {
     InitSent(HandshakeInitSentState),
     /// Handshake initiated by peer
     InitReceived {
-        hash: [u8; HASH_LEN],
-        chaining_key: [u8; HASH_LEN],
+        hash: Digest,
+        chaining_key: Digest,
         peer_ephemeral_public: [u8; PUBLIC_KEY_LEN],
         peer_index: u32,
     },
@@ -277,6 +233,9 @@ enum HandshakeState {
 
 pub struct Handshake {
     params: NoiseParams,
+    /// The suite this handshake runs under. Every primitive and every field
+    /// length below is read off it rather than out of a constant.
+    suite: &'static Suite,
     /// Index of the next session
     next_index: u32,
     /// Allow to have two outgoing handshakes in flight, because sometimes we may receive a delayed response to a handshake with bad networks
@@ -293,7 +252,7 @@ pub struct Handshake {
 
 #[derive(Default)]
 struct Cookies {
-    last_mac1: Option<[u8; 32]>,
+    last_mac1: Option<Digest>,
     index: u32,
     write_cookie: Option<[u8; 32]>,
 }
@@ -304,40 +263,47 @@ pub struct HalfHandshake {
     pub peer_static_public: [u8; PUBLIC_KEY_LEN],
 }
 
+/// Reads a peer's static public key out of an initiation without knowing which
+/// peer sent it.
+///
+/// The suite is a parameter because the caller resolved it from the message's
+/// length before it could know anything else about the packet; there is no peer
+/// yet to ask.
 pub fn parse_handshake_anon(
+    suite: &Suite,
     static_private: &[u8],
     static_public: &[u8],
     packet: &HandshakeInit,
 ) -> Result<HalfHandshake, WireGuardError> {
     let peer_index = packet.sender_idx;
     // initiator.chaining_key = HASH(CONSTRUCTION)
-    let mut chaining_key = INITIAL_CHAIN_KEY;
+    let mut chaining_key = suite.initial_chain_key;
     // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
-    let mut hash = INITIAL_CHAIN_HASH;
-    hash = sha256_hash(&hash, static_public);
+    let mut hash = suite.initial_hash;
+    hash = suite.hash(&hash, static_public);
     // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
-    let peer_ephemeral_public = *packet.unencrypted_ephemeral;
+    let peer_ephemeral_public = copy_public_key(packet.unencrypted_ephemeral);
     // initiator.hash = HASH(initiator.hash || msg.unencrypted_ephemeral)
-    hash = sha256_hash(&hash, &peer_ephemeral_public);
+    hash = suite.hash(&hash, &peer_ephemeral_public);
     // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
     // initiator.chaining_key = HMAC(temp, 0x1)
-    chaining_key = sha256_hmac(
-        &sha256_hmac(&chaining_key, &peer_ephemeral_public),
+    chaining_key = suite.mac(
+        &suite.mac(&chaining_key, &peer_ephemeral_public),
         &[0x01],
     );
     // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
     let ephemeral_shared = diffie_hellman(static_private, &peer_ephemeral_public);
-    let temp = sha256_hmac(&chaining_key, &ephemeral_shared);
+    let temp = suite.mac(&chaining_key, &ephemeral_shared);
     // initiator.chaining_key = HMAC(temp, 0x1)
-    chaining_key = sha256_hmac(&temp, &[0x01]);
+    chaining_key = suite.mac(&temp, &[0x01]);
     // key = HMAC(temp, initiator.chaining_key || 0x2)
-    let key = sha256_hmac2(&temp, &chaining_key, &[0x02]);
+    let key = suite.mac2(&temp, &chaining_key, &[0x02]);
 
     let mut peer_static_public = [0u8; PUBLIC_KEY_LEN];
     // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
-    aead_aes_gcm_open(
+    suite.open(
         &mut peer_static_public,
-        &key,
+        aead_key(suite, &key),
         0,
         packet.encrypted_static,
         &hash,
@@ -352,6 +318,7 @@ pub fn parse_handshake_anon(
 impl NoiseParams {
     /// New noise params struct from our secret key, peers public key, and optional preshared key
     fn new(
+        suite: &Suite,
         static_private: [u8; PRIVATE_KEY_LEN],
         static_public: [u8; PUBLIC_KEY_LEN],
         peer_static_public: [u8; PUBLIC_KEY_LEN],
@@ -359,7 +326,7 @@ impl NoiseParams {
     ) -> NoiseParams {
         let static_shared = diffie_hellman(&static_private, &peer_static_public);
 
-        let initial_sending_mac_key = sha256_hash(LABEL_MAC1, &peer_static_public);
+        let initial_sending_mac_key = suite.hash(LABEL_MAC1, &peer_static_public);
 
         NoiseParams {
             static_public,
@@ -390,6 +357,7 @@ impl NoiseParams {
 
 impl Handshake {
     pub(crate) fn new(
+        suite: &'static Suite,
         static_private: [u8; PRIVATE_KEY_LEN],
         static_public: [u8; PUBLIC_KEY_LEN],
         peer_static_public: [u8; PUBLIC_KEY_LEN],
@@ -397,6 +365,7 @@ impl Handshake {
         preshared_key: Option<[u8; 32]>,
     ) -> Handshake {
         let params = NoiseParams::new(
+            suite,
             static_private,
             static_public,
             peer_static_public,
@@ -405,6 +374,7 @@ impl Handshake {
 
         Handshake {
             params,
+            suite,
             next_index: global_idx,
             previous: HandshakeState::None,
             state: HandshakeState::None,
@@ -413,6 +383,11 @@ impl Handshake {
             cookies: Default::default(),
             last_rtt: None,
         }
+    }
+
+    /// The suite this handshake runs under.
+    pub(crate) fn suite(&self) -> &'static Suite {
+        self.suite
     }
 
     pub(crate) fn is_in_progress(&self) -> bool {
@@ -465,35 +440,35 @@ impl Handshake {
         dst: &'a mut [u8],
     ) -> Result<(&'a mut [u8], Session), WireGuardError> {
         // initiator.chaining_key = HASH(CONSTRUCTION)
-        let mut chaining_key = INITIAL_CHAIN_KEY;
+        let mut chaining_key = self.suite.initial_chain_key;
         // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
-        let mut hash = INITIAL_CHAIN_HASH;
-        hash = sha256_hash(&hash, &self.params.static_public);
+        let mut hash = self.suite.initial_hash;
+        hash = self.suite.hash(&hash, &self.params.static_public);
         // msg.sender_index = little_endian(initiator.sender_index)
         let peer_index = packet.sender_idx;
         // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
-        let peer_ephemeral_public = *packet.unencrypted_ephemeral;
+        let peer_ephemeral_public = copy_public_key(packet.unencrypted_ephemeral);
         // initiator.hash = HASH(initiator.hash || msg.unencrypted_ephemeral)
-        hash = sha256_hash(&hash, &peer_ephemeral_public);
+        hash = self.suite.hash(&hash, &peer_ephemeral_public);
         // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = sha256_hmac(
-            &sha256_hmac(&chaining_key, &peer_ephemeral_public),
+        chaining_key = self.suite.mac(
+            &self.suite.mac(&chaining_key, &peer_ephemeral_public),
             &[0x01],
         );
         // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
         let ephemeral_shared = diffie_hellman(&self.params.static_private, &peer_ephemeral_public);
-        let temp = sha256_hmac(&chaining_key, &ephemeral_shared);
+        let temp = self.suite.mac(&chaining_key, &ephemeral_shared);
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = sha256_hmac(&temp, &[0x01]);
+        chaining_key = self.suite.mac(&temp, &[0x01]);
         // key = HMAC(temp, initiator.chaining_key || 0x2)
-        let key = sha256_hmac2(&temp, &chaining_key, &[0x02]);
+        let key = self.suite.mac2(&temp, &chaining_key, &[0x02]);
 
         let mut peer_static_public_decrypted = [0u8; PUBLIC_KEY_LEN];
         // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
-        aead_aes_gcm_open(
+        self.suite.open(
             &mut peer_static_public_decrypted,
-            &key,
+            aead_key(self.suite, &key),
             0,
             packet.encrypted_static,
             &hash,
@@ -506,16 +481,16 @@ impl Handshake {
         .map_err(|_| WireGuardError::WrongKey)?;
 
         // initiator.hash = HASH(initiator.hash || msg.encrypted_static)
-        hash = sha256_hash(&hash, packet.encrypted_static);
+        hash = self.suite.hash(&hash, packet.encrypted_static);
         // temp = HMAC(initiator.chaining_key, DH(initiator.static_private, responder.static_public))
-        let temp = sha256_hmac(&chaining_key, &self.params.static_shared);
+        let temp = self.suite.mac(&chaining_key, &self.params.static_shared);
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = sha256_hmac(&temp, &[0x01]);
+        chaining_key = self.suite.mac(&temp, &[0x01]);
         // key = HMAC(temp, initiator.chaining_key || 0x2)
-        let key = sha256_hmac2(&temp, &chaining_key, &[0x02]);
+        let key = self.suite.mac2(&temp, &chaining_key, &[0x02]);
         // msg.encrypted_timestamp = AEAD(key, 0, TAI64N(), initiator.hash)
         let mut timestamp = [0u8; TIMESTAMP_LEN];
-        aead_aes_gcm_open(&mut timestamp, &key, 0, packet.encrypted_timestamp, &hash)?;
+        self.suite.open(&mut timestamp, aead_key(self.suite, &key), 0, packet.encrypted_timestamp, &hash)?;
 
         let timestamp = Tai64N::parse(&timestamp)?;
         if !timestamp.after(&self.last_handshake_timestamp) {
@@ -525,7 +500,7 @@ impl Handshake {
         self.last_handshake_timestamp = timestamp;
 
         // initiator.hash = HASH(initiator.hash || msg.encrypted_timestamp)
-        hash = sha256_hash(&hash, packet.encrypted_timestamp);
+        hash = self.suite.hash(&hash, packet.encrypted_timestamp);
 
         self.previous = std::mem::replace(
             &mut self.state,
@@ -554,44 +529,44 @@ impl Handshake {
         let peer_index = packet.sender_idx;
         let local_index = state.local_index;
 
-        let unencrypted_ephemeral = *packet.unencrypted_ephemeral;
+        let unencrypted_ephemeral = copy_public_key(packet.unencrypted_ephemeral);
         // msg.unencrypted_ephemeral = DH_PUBKEY(responder.ephemeral_private)
         // responder.hash = HASH(responder.hash || msg.unencrypted_ephemeral)
-        let mut hash = sha256_hash(&state.hash, &unencrypted_ephemeral);
+        let mut hash = self.suite.hash(&state.hash, &unencrypted_ephemeral);
         // temp = HMAC(responder.chaining_key, msg.unencrypted_ephemeral)
-        let temp = sha256_hmac(&state.chaining_key, &unencrypted_ephemeral);
+        let temp = self.suite.mac(&state.chaining_key, &unencrypted_ephemeral);
         // responder.chaining_key = HMAC(temp, 0x1)
-        let mut chaining_key = sha256_hmac(&temp, &[0x01]);
+        let mut chaining_key = self.suite.mac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.ephemeral_public))
         let ephemeral_shared = diffie_hellman(&state.ephemeral_private, &unencrypted_ephemeral);
-        let temp = sha256_hmac(&chaining_key, &ephemeral_shared);
+        let temp = self.suite.mac(&chaining_key, &ephemeral_shared);
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = sha256_hmac(&temp, &[0x01]);
+        chaining_key = self.suite.mac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
-        let temp = sha256_hmac(
+        let temp = self.suite.mac(
             &chaining_key,
             &diffie_hellman(&self.params.static_private, &unencrypted_ephemeral)
         );
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = sha256_hmac(&temp, &[0x01]);
+        chaining_key = self.suite.mac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, preshared_key)
-        let temp = sha256_hmac(
+        let temp = self.suite.mac(
             &chaining_key,
             &self.params.preshared_key.unwrap_or([0u8; 32])[..],
         );
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = sha256_hmac(&temp, &[0x01]);
+        chaining_key = self.suite.mac(&temp, &[0x01]);
         // temp2 = HMAC(temp, responder.chaining_key || 0x2)
-        let temp2 = sha256_hmac2(&temp, &chaining_key, &[0x02]);
+        let temp2 = self.suite.mac2(&temp, &chaining_key, &[0x02]);
         // key = HMAC(temp, temp2 || 0x3)
-        let key = sha256_hmac2(&temp, &temp2, &[0x03]);
+        let key = self.suite.mac2(&temp, &temp2, &[0x03]);
         // responder.hash = HASH(responder.hash || temp2)
-        hash = sha256_hash(&hash, &temp2);
+        hash = self.suite.hash(&hash, &temp2);
         // msg.encrypted_nothing = AEAD(key, 0, [empty], responder.hash)
-        aead_aes_gcm_open(&mut [], &key, 0, packet.encrypted_nothing, &hash)?;
+        self.suite.open(&mut [], aead_key(self.suite, &key), 0, packet.encrypted_nothing, &hash)?;
 
         // responder.hash = HASH(responder.hash || msg.encrypted_nothing)
-        // hash = sha256_hash(hash, buf[ENC_NOTHING_OFF..ENC_NOTHING_OFF + ENC_NOTHING_SZ]);
+        // hash = self.suite.hash(hash, buf[ENC_NOTHING_OFF..ENC_NOTHING_OFF + ENC_NOTHING_SZ]);
 
         // Derive keys
         // temp1 = HMAC(initiator.chaining_key, [empty])
@@ -601,9 +576,9 @@ impl Handshake {
         // initiator.receiving_key = temp3
         // initiator.sending_key_counter = 0
         // initiator.receiving_key_counter = 0
-        let temp1 = sha256_hmac(&chaining_key, &[]);
-        let temp2 = sha256_hmac(&temp1, &[0x01]);
-        let temp3 = sha256_hmac2(&temp1, &temp2, &[0x02]);
+        let temp1 = self.suite.mac(&chaining_key, &[]);
+        let temp2 = self.suite.mac(&temp1, &[0x01]);
+        let temp3 = self.suite.mac2(&temp1, &temp2, &[0x02]);
 
         let rtt_time = Instant::now().duration_since(state.time_sent);
         self.last_rtt = Some(rtt_time.as_millis() as u32);
@@ -613,7 +588,7 @@ impl Handshake {
         } else {
             self.state = HandshakeState::None;
         }
-        Ok(Session::new(local_index, peer_index, temp3, temp2))
+        Ok(Session::new(self.suite, local_index, peer_index, &temp3, &temp2))
     }
 
     pub(super) fn receive_cookie_reply(
@@ -632,7 +607,7 @@ impl Handshake {
             return Err(WireGuardError::WrongIndex);
         }
         // msg.encrypted_cookie = AEAD(HASH(LABEL_COOKIE || responder.static_public), msg.nonce, cookie, last_received_msg.mac1)
-        let key = sha256_hash(LABEL_COOKIE, &self.params.peer_static_public); // TODO: pre-compute
+        let key = self.suite.hash(LABEL_COOKIE, &self.params.peer_static_public); // TODO: pre-compute
 
         let aad = &mac1[..];
         let msg = packet.encrypted_cookie;
@@ -656,22 +631,31 @@ impl Handshake {
         local_index: u32,
         dst: &'a mut [u8],
     ) -> Result<&'a mut [u8], WireGuardError> {
-        let mac1_off = dst.len() - 64;
-        let mac2_off = dst.len() - 32;
+        /* From the suite, not from two hardcoded MAC widths. Measured
+         * backwards from the end of the message with constants, as this was
+         * written, both offsets are wrong for any suite whose hash is not the
+         * one the constants were chosen for, and wrong in the same way here as
+         * in the verifier, so the two agree with each other and mac1 lands
+         * across the mac1/mac2 boundary. */
+        let mac1_off = self.suite.mac1_offset(dst.len());
+        let mac2_off = self.suite.mac2_offset(dst.len());
 
         // msg.mac1 = MAC(HASH(LABEL_MAC1 || responder.static_public), msg[0:offsetof(msg.mac1)])
-        let msg_mac1 = hmac_sha256_mac_32(&self.params.sending_mac1_key, &dst[..mac1_off]);
+        let msg_mac1 = self.suite.mac(&self.params.sending_mac1_key, &dst[..mac1_off]);
 
-        dst[mac1_off..mac2_off].copy_from_slice(&msg_mac1[..]);
+        dst[mac1_off..mac2_off].copy_from_slice(&msg_mac1);
 
         //msg.mac2 = MAC(initiator.last_received_cookie, msg[0:offsetof(msg.mac2)])
-        let msg_mac2: [u8; 32] = if let Some(cookie) = self.cookies.write_cookie {
-            hmac_sha256_mac_32(&cookie, &dst[..mac2_off])
+        if let Some(cookie) = self.cookies.write_cookie {
+            let msg_mac2 = self.suite.mac(&cookie, &dst[..mac2_off]);
+            dst[mac2_off..].copy_from_slice(&msg_mac2);
         } else {
-            [0u8; 32]
-        };
-
-        dst[mac2_off..].copy_from_slice(&msg_mac2[..]);
+            /* No cookie has been issued, so the field is zeroed rather than
+             * carrying a MAC. Its width is still the suite's. */
+            for b in dst[mac2_off..].iter_mut() {
+                *b = 0;
+            }
+        }
 
         self.cookies.index = local_index;
         self.cookies.last_mac1 = Some(msg_mac1);
@@ -682,23 +666,29 @@ impl Handshake {
         &mut self,
         dst: &'a mut [u8],
     ) -> Result<&'a mut [u8], WireGuardError> {
-        if dst.len() < super::HANDSHAKE_INIT_SZ {
+        let framed_len = self.suite.initiation_len();
+        if dst.len() < framed_len {
             return Err(WireGuardError::DestinationBufferTooSmall);
         }
 
+        /* Every field width below comes from the suite. They were literals,
+         * which is the same thing only for the one suite those literals were
+         * written for. */
+        let pk = self.suite.public_key_len;
+        let tag = self.suite.aead_overhead;
         let (message_type, rest) = dst.split_at_mut(4);
         let (sender_index, rest) = rest.split_at_mut(4);
-        let (unencrypted_ephemeral, rest) = rest.split_at_mut(65);
-        let (encrypted_static, rest) = rest.split_at_mut(65 + 16);
-        let (encrypted_timestamp, _) = rest.split_at_mut(12 + 16);
+        let (unencrypted_ephemeral, rest) = rest.split_at_mut(pk);
+        let (encrypted_static, rest) = rest.split_at_mut(pk + tag);
+        let (encrypted_timestamp, _) = rest.split_at_mut(suite::TIMESTAMP_LEN + tag);
 
         let local_index = self.inc_index();
 
         // initiator.chaining_key = HASH(CONSTRUCTION)
-        let mut chaining_key = INITIAL_CHAIN_KEY;
+        let mut chaining_key = self.suite.initial_chain_key;
         // initiator.hash = HASH(HASH(initiator.chaining_key || IDENTIFIER) || responder.static_public)
-        let mut hash = INITIAL_CHAIN_HASH;
-        hash = sha256_hash(&hash, &self.params.peer_static_public);
+        let mut hash = self.suite.initial_hash;
+        hash = self.suite.hash(&hash, &self.params.peer_static_public);
         // initiator.ephemeral_private = DH_GENERATE()
         let ephemeral_private = x25519::dh_generate();
         // msg.message_type = 1
@@ -709,38 +699,38 @@ impl Handshake {
         // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
         unencrypted_ephemeral.copy_from_slice(&x25519::dh_make_pub(&ephemeral_private));
         // initiator.hash = HASH(initiator.hash || msg.unencrypted_ephemeral)
-        hash = sha256_hash(&hash, unencrypted_ephemeral);
+        hash = self.suite.hash(&hash, unencrypted_ephemeral);
         // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = sha256_hmac(&sha256_hmac(&chaining_key, unencrypted_ephemeral), &[0x01]);
+        chaining_key = self.suite.mac(&self.suite.mac(&chaining_key, unencrypted_ephemeral), &[0x01]);
         // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
         let ephemeral_shared = diffie_hellman(&ephemeral_private, &self.params.peer_static_public);
-        let temp = sha256_hmac(&chaining_key, &ephemeral_shared);
+        let temp = self.suite.mac(&chaining_key, &ephemeral_shared);
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = sha256_hmac(&temp, &[0x01]);
+        chaining_key = self.suite.mac(&temp, &[0x01]);
         // key = HMAC(temp, initiator.chaining_key || 0x2)
-        let key = sha256_hmac2(&temp, &chaining_key, &[0x02]);
+        let key = self.suite.mac2(&temp, &chaining_key, &[0x02]);
         // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
-        aead_aes_gcm_seal(
+        self.suite.seal(
             encrypted_static,
-            &key,
+            aead_key(self.suite, &key),
             0,
             &self.params.static_public,
             &hash,
         );
         // initiator.hash = HASH(initiator.hash || msg.encrypted_static)
-        hash = sha256_hash(&hash, encrypted_static);
+        hash = self.suite.hash(&hash, encrypted_static);
         // temp = HMAC(initiator.chaining_key, DH(initiator.static_private, responder.static_public))
-        let temp = sha256_hmac(&chaining_key, &self.params.static_shared);
+        let temp = self.suite.mac(&chaining_key, &self.params.static_shared);
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = sha256_hmac(&temp, &[0x01]);
+        chaining_key = self.suite.mac(&temp, &[0x01]);
         // key = HMAC(temp, initiator.chaining_key || 0x2)
-        let key = sha256_hmac2(&temp, &chaining_key, &[0x02]);
+        let key = self.suite.mac2(&temp, &chaining_key, &[0x02]);
         // msg.encrypted_timestamp = AEAD(key, 0, TAI64N(), initiator.hash)
         let timestamp = self.stamper.stamp();
-        aead_aes_gcm_seal(encrypted_timestamp, &key, 0, &timestamp, &hash);
+        self.suite.seal(encrypted_timestamp, aead_key(self.suite, &key), 0, &timestamp, &hash);
         // initiator.hash = HASH(initiator.hash || msg.encrypted_timestamp)
-        hash = sha256_hash(&hash, encrypted_timestamp);
+        hash = self.suite.hash(&hash, encrypted_timestamp);
 
         let time_now = Instant::now();
         self.previous = std::mem::replace(
@@ -754,14 +744,15 @@ impl Handshake {
             }),
         );
 
-        self.append_mac1_and_mac2(local_index, &mut dst[..super::HANDSHAKE_INIT_SZ])
+        self.append_mac1_and_mac2(local_index, &mut dst[..framed_len])
     }
 
     fn format_handshake_response<'a>(
         &mut self,
         dst: &'a mut [u8],
     ) -> Result<(&'a mut [u8], Session), WireGuardError> {
-        if dst.len() < super::HANDSHAKE_RESP_SZ {
+        let framed_len = self.suite.response_len();
+        if dst.len() < framed_len {
             return Err(WireGuardError::DestinationBufferTooSmall);
         }
 
@@ -778,11 +769,13 @@ impl Handshake {
             }
         };
 
+        let pk = self.suite.public_key_len;
+        let tag = self.suite.aead_overhead;
         let (message_type, rest) = dst.split_at_mut(4);
         let (sender_index, rest) = rest.split_at_mut(4);
         let (receiver_index, rest) = rest.split_at_mut(4);
-        let (unencrypted_ephemeral, rest) = rest.split_at_mut(65);
-        let (encrypted_nothing, _) = rest.split_at_mut(16);
+        let (unencrypted_ephemeral, rest) = rest.split_at_mut(pk);
+        let (encrypted_nothing, _) = rest.split_at_mut(tag);
 
         // responder.ephemeral_private = DH_GENERATE()
         let ephemeral_private = x25519::dh_generate();
@@ -797,38 +790,38 @@ impl Handshake {
         // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
         unencrypted_ephemeral.copy_from_slice(&x25519::dh_make_pub(&ephemeral_private));
         // responder.hash = HASH(responder.hash || msg.unencrypted_ephemeral)
-        hash = sha256_hash(&hash, unencrypted_ephemeral);
+        hash = self.suite.hash(&hash, unencrypted_ephemeral);
         // temp = HMAC(responder.chaining_key, msg.unencrypted_ephemeral)
-        let temp = sha256_hmac(&chaining_key, unencrypted_ephemeral);
+        let temp = self.suite.mac(&chaining_key, unencrypted_ephemeral);
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = sha256_hmac(&temp, &[0x01]);
+        chaining_key = self.suite.mac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.ephemeral_public))
         let ephemeral_shared = diffie_hellman(&ephemeral_private, &peer_ephemeral_public);
-        let temp = sha256_hmac(&chaining_key, &ephemeral_shared);
+        let temp = self.suite.mac(&chaining_key, &ephemeral_shared);
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = sha256_hmac(&temp, &[0x01]);
+        chaining_key = self.suite.mac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
-        let temp = sha256_hmac(
+        let temp = self.suite.mac(
             &chaining_key,
             &diffie_hellman(&ephemeral_private, &self.params.peer_static_public)
         );
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = sha256_hmac(&temp, &[0x01]);
+        chaining_key = self.suite.mac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, preshared_key)
-        let temp = sha256_hmac(
+        let temp = self.suite.mac(
             &chaining_key,
             &self.params.preshared_key.unwrap_or([0u8; 32])[..],
         );
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = sha256_hmac(&temp, &[0x01]);
+        chaining_key = self.suite.mac(&temp, &[0x01]);
         // temp2 = HMAC(temp, responder.chaining_key || 0x2)
-        let temp2 = sha256_hmac2(&temp, &chaining_key, &[0x02]);
+        let temp2 = self.suite.mac2(&temp, &chaining_key, &[0x02]);
         // key = HMAC(temp, temp2 || 0x3)
-        let key = sha256_hmac2(&temp, &temp2, &[0x03]);
+        let key = self.suite.mac2(&temp, &temp2, &[0x03]);
         // responder.hash = HASH(responder.hash || temp2)
-        hash = sha256_hash(&hash, &temp2);
+        hash = self.suite.hash(&hash, &temp2);
         // msg.encrypted_nothing = AEAD(key, 0, [empty], responder.hash)
-        aead_aes_gcm_seal(encrypted_nothing, &key, 0, &[], &hash);
+        self.suite.seal(encrypted_nothing, aead_key(self.suite, &key), 0, &[], &hash);
 
         // Derive keys
         // temp1 = HMAC(initiator.chaining_key, [empty])
@@ -838,13 +831,13 @@ impl Handshake {
         // initiator.receiving_key = temp3
         // initiator.sending_key_counter = 0
         // initiator.receiving_key_counter = 0
-        let temp1 = sha256_hmac(&chaining_key, &[]);
-        let temp2 = sha256_hmac(&temp1, &[0x01]);
-        let temp3 = sha256_hmac2(&temp1, &temp2, &[0x02]);
+        let temp1 = self.suite.mac(&chaining_key, &[]);
+        let temp2 = self.suite.mac(&temp1, &[0x01]);
+        let temp3 = self.suite.mac2(&temp1, &temp2, &[0x02]);
 
-        let dst = self.append_mac1_and_mac2(local_index, &mut dst[..super::HANDSHAKE_RESP_SZ])?;
+        let dst = self.append_mac1_and_mac2(local_index, &mut dst[..framed_len])?;
 
-        Ok((dst, Session::new(local_index, peer_index, temp2, temp3)))
+        Ok((dst, Session::new(self.suite, local_index, peer_index, &temp2, &temp3)))
     }
 }
 
@@ -901,11 +894,11 @@ mod tests {
 
         let mut encrypted_nothing: [u8; 16] = Default::default();
 
-        aead_aes_gcm_seal(&mut encrypted_nothing, &key, counter, &[], &aad);
+        suite::LEGACY.seal(&mut encrypted_nothing, &key, counter, &[], &aad);
 
         eprintln!("encrypted_nothing: {:?}", encrypted_nothing);
 
-        aead_aes_gcm_open(&mut [], &key, counter, &encrypted_nothing, &aad)
+        suite::LEGACY.open(&mut [], &key, counter, &encrypted_nothing, &aad)
             .expect("Should open what we just sealed");
     }
 }

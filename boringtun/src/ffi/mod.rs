@@ -291,6 +291,7 @@ pub unsafe extern "C" fn new_tunnel(
     };
 
     let tunnel = Box::new(Mutex::new(Tunn::new(
+        &crate::noise::suite::LEGACY,
         private_key,
         public_key,
         preshared_key,

@@ -323,6 +323,7 @@ impl Device {
         allowed_ips: &[AllowedIP],
         keepalive: Option<u16>,
         preshared_key: Option<[u8; handshake::SHARED_SECRET_KEY_LEN]>,
+        suite: &'static crate::noise::Suite,
     ) {
         if remove {
             // Completely remove a peer
@@ -342,6 +343,7 @@ impl Device {
             .expect("Private key must be set first");
 
         let tunn = Tunn::new(
+            suite,
             device_key_pair.0,
             pub_key,
             preshared_key,
@@ -637,7 +639,10 @@ impl Device {
 
                     let peer = match &parsed_packet {
                         Packet::HandshakeInit(p) => {
-                            parse_handshake_anon(private_key, public_key, p)
+                            /* The suite came out of the packet's own length,
+                             * before any peer was known, which is the only
+                             * thing available at this point. */
+                            parse_handshake_anon(p.suite, private_key, public_key, p)
                                 .ok()
                                 .and_then(|hh| {
                                     d.peers.get(&hh.peer_static_public)

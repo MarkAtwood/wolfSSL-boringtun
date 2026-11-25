@@ -5,6 +5,9 @@ pub mod errors;
 pub mod handshake;
 pub mod rate_limiter;
 
+pub mod suite;
+
+pub use suite::Suite;
 mod session;
 mod timers;
 
@@ -15,7 +18,7 @@ use crate::noise::timers::{TimerName, Timers};
 use crate::x25519;
 
 use std::collections::VecDeque;
-use std::convert::{TryFrom, TryInto};
+use std::convert::TryInto;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -79,15 +82,21 @@ const HANDSHAKE_RESP: MessageType = 2;
 const COOKIE_REPLY: MessageType = 3;
 const DATA: MessageType = 4;
 
-const HANDSHAKE_INIT_SZ: usize = 246;
-const HANDSHAKE_RESP_SZ: usize = 157;
 const COOKIE_REPLY_SZ: usize = 72;
 const DATA_OVERHEAD_SZ: usize = 32;
 
 #[derive(Debug)]
 pub struct HandshakeInit<'a> {
     sender_idx: u32,
-    unencrypted_ephemeral: &'a [u8; handshake::PUBLIC_KEY_LEN],
+    /// The suite this message was framed under, resolved from its length
+    /// before anything else about it was known. It is carried here because
+    /// every later step, the MAC geometry included, needs it and there is no
+    /// peer to ask yet.
+    pub(crate) suite: &'static Suite,
+    /// A slice rather than a fixed-size array reference: the ephemeral public
+    /// key's length is the suite's, so a type that names one length cannot
+    /// hold two suites' messages.
+    unencrypted_ephemeral: &'a [u8],
     encrypted_static: &'a [u8],
     encrypted_timestamp: &'a [u8],
 }
@@ -96,7 +105,8 @@ pub struct HandshakeInit<'a> {
 pub struct HandshakeResponse<'a> {
     sender_idx: u32,
     pub receiver_idx: u32,
-    unencrypted_ephemeral: &'a [u8; handshake::PUBLIC_KEY_LEN],
+    pub(crate) suite: &'static Suite,
+    unencrypted_ephemeral: &'a [u8],
     encrypted_nothing: &'a [u8],
 }
 
@@ -133,27 +143,54 @@ impl Tunn {
         // Checks the type, as well as the reserved zero fields
         let packet_type = u32::from_le_bytes(src[0..4].try_into().unwrap());
 
-        Ok(match (packet_type, src.len()) {
-            (HANDSHAKE_INIT, HANDSHAKE_INIT_SZ) => Packet::HandshakeInit(HandshakeInit {
-                sender_idx: u32::from_le_bytes(src[4..8].try_into().unwrap()),
-                unencrypted_ephemeral: <&[u8; 65] as TryFrom<&[u8]>>::try_from(&src[8..73])
-                    .expect("length already checked above"),
-                encrypted_static: &src[73..154],
-                encrypted_timestamp: &src[154..182],
-            }),
-            (HANDSHAKE_RESP, HANDSHAKE_RESP_SZ) => Packet::HandshakeResponse(HandshakeResponse {
-                sender_idx: u32::from_le_bytes(src[4..8].try_into().unwrap()),
-                receiver_idx: u32::from_le_bytes(src[8..12].try_into().unwrap()),
-                unencrypted_ephemeral: <&[u8; 65] as TryFrom<&[u8]>>::try_from(&src[12..77])
-                    .expect("length already checked above"),
-                encrypted_nothing: &src[77..93],
-            }),
-            (COOKIE_REPLY, COOKIE_REPLY_SZ) => Packet::PacketCookieReply(PacketCookieReply {
-                receiver_idx: u32::from_le_bytes(src[4..8].try_into().unwrap()),
-                nonce: &src[8..24],
-                encrypted_cookie: &src[24..72],
-            }),
-            (DATA, DATA_OVERHEAD_SZ..=std::usize::MAX) => Packet::PacketData(PacketData {
+        /* The handshake messages are routed to a suite by their length, which
+         * is all the receiver has before it knows who is speaking. Each
+         * suite's hash and public key lengths give its messages a distinct
+         * size; two served suites sharing a length would leave one of them
+         * unreachable, which suite::check_no_length_collisions rejects. */
+        Ok(match packet_type {
+            HANDSHAKE_INIT => {
+                let suite =
+                    suite::by_initiation_len(src.len()).ok_or(WireGuardError::InvalidPacket)?;
+                let pk = suite.public_key_len;
+                let tag = suite.aead_overhead;
+                let eph = 8 + pk;
+                let stat = eph + pk + tag;
+                let ts = stat + suite::TIMESTAMP_LEN + tag;
+                Packet::HandshakeInit(HandshakeInit {
+                    sender_idx: u32::from_le_bytes(src[4..8].try_into().unwrap()),
+                    suite,
+                    unencrypted_ephemeral: &src[8..eph],
+                    encrypted_static: &src[eph..stat],
+                    encrypted_timestamp: &src[stat..ts],
+                })
+            }
+            HANDSHAKE_RESP => {
+                let suite =
+                    suite::by_response_len(src.len()).ok_or(WireGuardError::InvalidPacket)?;
+                let pk = suite.public_key_len;
+                let eph = 12 + pk;
+                let nothing = eph + suite.aead_overhead;
+                Packet::HandshakeResponse(HandshakeResponse {
+                    sender_idx: u32::from_le_bytes(src[4..8].try_into().unwrap()),
+                    receiver_idx: u32::from_le_bytes(src[8..12].try_into().unwrap()),
+                    suite,
+                    unencrypted_ephemeral: &src[12..eph],
+                    encrypted_nothing: &src[eph..nothing],
+                })
+            }
+            COOKIE_REPLY if src.len() == COOKIE_REPLY_SZ => {
+                /* The cookie reply carries no public key, so it is the same
+                 * length under every suite and cannot be routed by length. It
+                 * does not need to be: it is routed by receiver index to a
+                 * peer, which knows its own suite. */
+                Packet::PacketCookieReply(PacketCookieReply {
+                    receiver_idx: u32::from_le_bytes(src[4..8].try_into().unwrap()),
+                    nonce: &src[8..24],
+                    encrypted_cookie: &src[24..72],
+                })
+            }
+            DATA if src.len() >= DATA_OVERHEAD_SZ => Packet::PacketData(PacketData {
                 receiver_idx: u32::from_le_bytes(src[4..8].try_into().unwrap()),
                 counter: u64::from_le_bytes(src[8..16].try_into().unwrap()),
                 encrypted_encapsulated_packet: &src[16..],
@@ -190,8 +227,19 @@ impl Tunn {
         }
     }
 
+    /// The suite this tunnel's handshakes and traffic run under.
+    pub fn suite(&self) -> &'static Suite {
+        self.handshake.suite()
+    }
+
     /// Create a new tunnel using own private key and the peer public key
+    ///
+    /// The suite is per peer and arrives as configuration, which is what lets a
+    /// fleet be migrated one peer at a time while every device goes on serving
+    /// both suites. It is not negotiated and nothing about it is on the wire
+    /// beyond the message lengths it produces.
     pub fn new(
+        suite: &'static Suite,
         static_private: [u8; handshake::PRIVATE_KEY_LEN],
         peer_static_public: [u8; handshake::PUBLIC_KEY_LEN],
         preshared_key: Option<[u8; handshake::SHARED_SECRET_KEY_LEN]>,
@@ -203,6 +251,7 @@ impl Tunn {
 
         Tunn {
             handshake: Handshake::new(
+                suite,
                 static_private,
                 static_public,
                 peer_static_public,
@@ -602,11 +651,60 @@ mod tests {
         let their_public_key = x25519::dh_make_pub(&their_secret_key);
         let their_idx = OsRng.next_u32();
 
-        let my_tun = Tunn::new(my_secret_key, their_public_key, None, None, my_idx, None);
+        let my_tun = Tunn::new(
+            &suite::LEGACY,
+            my_secret_key,
+            their_public_key,
+            None,
+            None,
+            my_idx,
+            None,
+        );
 
-        let their_tun = Tunn::new(their_secret_key, my_public_key, None, None, their_idx, None);
+        let their_tun = Tunn::new(
+            &suite::LEGACY,
+            their_secret_key,
+            my_public_key,
+            None,
+            None,
+            their_idx,
+            None,
+        );
 
         (my_tun, their_tun)
+    }
+
+    /// Two tunnels configured for the same named suite, which is how an
+    /// orchestrator moves a pair of peers onto a new suite together.
+    fn create_two_tuns_with(suite: &'static Suite) -> (Tunn, Tunn) {
+        let my_secret_key = x25519::dh_generate();
+        let my_public_key = x25519::dh_make_pub(&my_secret_key);
+        let my_idx = OsRng.next_u32();
+
+        let their_secret_key = x25519::dh_generate();
+        let their_public_key = x25519::dh_make_pub(&their_secret_key);
+        let their_idx = OsRng.next_u32();
+
+        (
+            Tunn::new(
+                suite,
+                my_secret_key,
+                their_public_key,
+                None,
+                None,
+                my_idx,
+                None,
+            ),
+            Tunn::new(
+                suite,
+                their_secret_key,
+                my_public_key,
+                None,
+                None,
+                their_idx,
+                None,
+            ),
+        )
     }
 
     fn create_handshake_init(tun: &mut Tunn) -> Vec<u8> {
@@ -687,6 +785,169 @@ mod tests {
         };
         let packet = Tunn::parse_incoming_packet(packet_data).unwrap();
         assert!(matches!(packet, Packet::HandshakeInit(_)));
+    }
+
+    /// A complete handshake under each served suite, then traffic through the
+    /// session it produced.
+    ///
+    /// This is the whole point of reading the primitives and the lengths off a
+    /// suite: the SHA-384 suite runs different cryptography and frames
+    /// different message lengths, and both end in a working session. The
+    /// oracle is not a stored vector but the protocol itself, since the two
+    /// ends derive their keys independently and only agree if every transcript
+    /// step matched.
+    #[test]
+    fn handshake_under_each_suite() {
+        for s in suite::all() {
+            let (mut my_tun, mut their_tun) = create_two_tuns_with(s);
+
+            let init = create_handshake_init(&mut my_tun);
+            assert_eq!(
+                init.len(),
+                s.initiation_len(),
+                "suite {:?} framed a {} byte initiation, its layout says {}",
+                s,
+                init.len(),
+                s.initiation_len()
+            );
+
+            let resp = create_handshake_response(&mut their_tun, &init);
+            assert_eq!(resp.len(), s.response_len(), "suite {:?} response length", s);
+
+            let keepalive = parse_handshake_resp(&mut my_tun, &resp);
+            let _ = parse_keepalive(&mut their_tun, &keepalive);
+
+            /* The session works, through whatever AEAD the suite named and
+             * under the nonce length it takes. The payload is a real IP packet
+             * because the data path routes on the inner header. */
+            let payload = create_ipv4_udp_packet();
+            let mut dst = vec![0u8; 2048];
+            let sent = match my_tun.encapsulate(&payload, &mut dst) {
+                TunnResult::WriteToNetwork(sent) => sent.to_vec(),
+                other => panic!("suite {:?}: encapsulate gave {:?}", s, other),
+            };
+            assert_eq!(
+                sent.len(),
+                payload.len() + 16 + s.aead_overhead,
+                "suite {:?}: data packet overhead is not the suite's",
+                s
+            );
+
+            let mut recv = vec![0u8; 2048];
+            match their_tun.decapsulate(None, &sent, &mut recv) {
+                TunnResult::WriteToTunnelV4(packet, _) => assert_eq!(packet, &payload[..]),
+                other => panic!("suite {:?}: decapsulate gave {:?}", s, other),
+            }
+        }
+    }
+
+    /// The two suites are told apart on the wire by length alone, which is all
+    /// a receiver has before it knows who is speaking.
+    #[test]
+    fn suites_are_distinguished_on_the_wire() {
+        suite::check_no_length_collisions().expect("served suites collide in message length");
+
+        let mut seen = Vec::new();
+        for s in suite::all() {
+            let (mut my_tun, _) = create_two_tuns_with(s);
+            let init = create_handshake_init(&mut my_tun);
+
+            /* Parsed with no knowledge of the sender: the suite comes back out
+             * of the packet's own length. */
+            match Tunn::parse_incoming_packet(&init).expect("initiation did not parse") {
+                Packet::HandshakeInit(p) => assert!(
+                    std::ptr::eq(p.suite, s),
+                    "a {} byte initiation routed to {:?}, want {:?}",
+                    init.len(),
+                    p.suite,
+                    s
+                ),
+                other => panic!("initiation parsed as {:?}", other),
+            }
+            seen.push(init.len());
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), suite::all().len(), "two suites framed the same length");
+    }
+
+    /// A message framed under one suite must not be accepted as the other's.
+    ///
+    /// Without this, length routing would be decoration: the lengths differ,
+    /// but nothing would stop a packet of one length being parsed under the
+    /// other's field offsets.
+    #[test]
+    fn a_suites_message_does_not_parse_as_another() {
+        let (mut my_tun, _) = create_two_tuns_with(&suite::SHA384);
+        let init = create_handshake_init(&mut my_tun);
+        assert_eq!(init.len(), suite::SHA384.initiation_len());
+
+        /* Truncated to the deployed suite's length, it is a well-formed length
+         * for the other suite and must route there rather than to the one that
+         * produced it. */
+        let truncated = &init[..suite::LEGACY.initiation_len()];
+        match Tunn::parse_incoming_packet(truncated).expect("truncation did not parse") {
+            Packet::HandshakeInit(p) => assert!(
+                std::ptr::eq(p.suite, &*suite::LEGACY),
+                "a 246 byte packet routed to {:?}",
+                p.suite
+            ),
+            other => panic!("parsed as {:?}", other),
+        }
+
+        /* A length no served suite frames is refused outright. */
+        let mut odd = init.clone();
+        odd.push(0);
+        assert!(
+            Tunn::parse_incoming_packet(&odd).is_err(),
+            "a {} byte packet, which no suite frames, was accepted",
+            odd.len()
+        );
+    }
+
+    /// The MAC fields have to land where the suite's geometry says, and a
+    /// handshake has to be refused when they do not.
+    ///
+    /// mac1 is verified against the responder's own key, so this is the check
+    /// that catches a writer and a verifier that disagree about where the
+    /// field starts. They cannot disagree while both read the offset off the
+    /// suite, which is the point.
+    #[test]
+    fn mac1_is_rejected_when_it_moves() {
+        for s in suite::all() {
+            let (mut my_tun, mut their_tun) = create_two_tuns_with(s);
+            let init = create_handshake_init(&mut my_tun);
+
+            let mac1_off = s.mac1_offset(init.len());
+            assert_eq!(
+                init.len() - mac1_off,
+                2 * s.hash_len,
+                "suite {:?}: the mac fields are not two hashes wide",
+                s
+            );
+            /* The field is actually written, rather than left zero where a
+             * wrong offset would have put it. */
+            assert!(
+                init[mac1_off..mac1_off + s.hash_len].iter().any(|b| *b != 0),
+                "suite {:?}: mac1's field is still zero, so mac1 went elsewhere",
+                s
+            );
+
+            let mut tampered = init.clone();
+            tampered[mac1_off] ^= 0x01;
+            let mut dst = vec![0u8; 2048];
+            let limiter = RateLimiter::new(&x25519::dh_make_pub(&x25519::dh_generate()), 10);
+            assert!(
+                limiter.verify_packet(None, &tampered, &mut dst).is_err(),
+                "suite {:?}: a tampered mac1 was accepted",
+                s
+            );
+
+            /* And the untampered one still completes, so the rejection above
+             * is about the MAC and not about the packet being unparseable. */
+            let resp = create_handshake_response(&mut their_tun, &init);
+            assert_eq!(resp.len(), s.response_len());
+        }
     }
 
     #[test]

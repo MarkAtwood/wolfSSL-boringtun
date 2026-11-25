@@ -1,5 +1,6 @@
-use super::handshake::{sha256_hash, hmac_sha256_mac_32, hmac_sha256_mac_32_2, hmac_sha256_mac_16};
+use super::handshake::{hmac_sha256_mac_16, hmac_sha256_mac_32_2};
 use crate::noise::handshake::{LABEL_COOKIE, LABEL_MAC1};
+use crate::noise::suite::{self, Digest, Suite};
 use crate::noise::{HandshakeInit, HandshakeResponse, Packet, Tunn, TunnResult, WireGuardError};
 
 #[cfg(feature = "mock-instant")]
@@ -40,13 +41,25 @@ pub struct RateLimiter {
     start_time: Instant,
     /// A single 64 bit counter (should suffice for many years)
     nonce_ctr: AtomicU64,
-    mac1_key: [u8; 32],
-    cookie_key: [u8; 32],
+    /// The mac1 and cookie keys, one pair per suite.
+    ///
+    /// Both are hashes of a label and our own public key, so each is the
+    /// suite's hash length and a suite with a different hash has different
+    /// keys. One rate limiter serves a whole device, which may serve more than
+    /// one suite, so one pair of keys will not do.
+    suite_keys: Vec<SuiteKeys>,
     limit: u64,
     /// The counter since last reset
     count: AtomicU64,
     /// The time last reset was performed on this rate limiter
     last_reset: Mutex<Instant>,
+}
+
+/// The keys one suite's MACs and cookies are computed with.
+struct SuiteKeys {
+    suite: &'static Suite,
+    mac1_key: Digest,
+    cookie_key: Digest,
 }
 
 impl RateLimiter {
@@ -58,8 +71,14 @@ impl RateLimiter {
             secret_key,
             start_time: Instant::now(),
             nonce_ctr: AtomicU64::new(0),
-            mac1_key: sha256_hash(LABEL_MAC1, public_key),
-            cookie_key: sha256_hash(LABEL_COOKIE, public_key),
+            suite_keys: suite::all()
+                .iter()
+                .map(|s| SuiteKeys {
+                    suite: s,
+                    mac1_key: s.hash(LABEL_MAC1, public_key),
+                    cookie_key: s.hash(LABEL_COOKIE, public_key),
+                })
+                .collect(),
             limit,
             count: AtomicU64::new(0),
             last_reset: Mutex::new(Instant::now()),
@@ -110,8 +129,17 @@ impl RateLimiter {
         self.count.fetch_add(1, Ordering::SeqCst) >= self.limit
     }
 
+    /// The keys for a suite this device serves.
+    fn keys_for(&self, suite: &Suite) -> Result<&SuiteKeys, WireGuardError> {
+        self.suite_keys
+            .iter()
+            .find(|k| std::ptr::eq(k.suite, suite))
+            .ok_or(WireGuardError::InvalidPacket)
+    }
+
     pub(crate) fn format_cookie_reply<'a>(
         &self,
+        suite: &Suite,
         idx: u32,
         cookie: Cookie,
         mac1: &[u8],
@@ -134,7 +162,8 @@ impl RateLimiter {
 
         let (cipher_out, tag_out) = encrypted_cookie.split_at_mut(cookie.len());
         let mut gcm = GCM::new().map_err(|_| WireGuardError::DestinationBufferTooSmall)?;
-        gcm.init(&self.cookie_key).map_err(|_| WireGuardError::DestinationBufferTooSmall)?;
+        gcm.init(&self.keys_for(suite)?.cookie_key)
+            .map_err(|_| WireGuardError::DestinationBufferTooSmall)?;
         gcm.encrypt(&cookie, cipher_out, nonce, mac1, tag_out)
             .map_err(|_| WireGuardError::DestinationBufferTooSmall)?;
 
@@ -151,14 +180,24 @@ impl RateLimiter {
         let packet = Tunn::parse_incoming_packet(src)?;
 
         // Verify and rate limit handshake messages only
-        if let Packet::HandshakeInit(HandshakeInit { sender_idx, .. })
-        | Packet::HandshakeResponse(HandshakeResponse { sender_idx, .. }) = packet
+        if let Packet::HandshakeInit(HandshakeInit {
+            sender_idx, suite, ..
+        })
+        | Packet::HandshakeResponse(HandshakeResponse {
+            sender_idx, suite, ..
+        }) = packet
         {
-            let (msg, macs) = src.split_at(src.len() - 64);
-            let (mac1, mac2) = macs.split_at(32);
+            /* The MAC fields are located from the suite, not by subtracting two
+             * hardcoded widths from the end of the packet. Those constants are
+             * right only for the suite they were written for, and they are
+             * wrong in the same way in the writer, so the two agree with each
+             * other while mac1 straddles the mac1/mac2 boundary. */
+            let keys = self.keys_for(suite).map_err(TunnResult::Err)?;
+            let (msg, macs) = src.split_at(suite.mac1_offset(src.len()));
+            let (mac1, mac2) = macs.split_at(suite.hash_len);
 
-            let computed_mac1 = hmac_sha256_mac_32(&self.mac1_key, msg);
-            verify_slices_are_equal(&computed_mac1[..], mac1)
+            let computed_mac1 = suite.mac(&keys.mac1_key, msg);
+            verify_slices_are_equal(&computed_mac1, mac1)
                 .map_err(|_| TunnResult::Err(WireGuardError::InvalidMac))?;
 
             if self.is_under_load() {
@@ -169,11 +208,11 @@ impl RateLimiter {
 
                 // Only given an address can we validate mac2
                 let cookie = self.current_cookie(addr);
-                let computed_mac2 = hmac_sha256_mac_32_2(&cookie, msg, mac1);
+                let computed_mac2 = suite.mac2(&cookie, msg, mac1);
 
-                if verify_slices_are_equal(&computed_mac2[..], mac2).is_err() {
+                if verify_slices_are_equal(&computed_mac2, mac2).is_err() {
                     let cookie_packet = self
-                        .format_cookie_reply(sender_idx, cookie, mac1, dst)
+                        .format_cookie_reply(suite, sender_idx, cookie, mac1, dst)
                         .map_err(TunnResult::Err)?;
                     return Err(TunnResult::WriteToNetwork(cookie_packet));
                 }

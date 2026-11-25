@@ -175,6 +175,14 @@ fn api_get(writer: &mut BufWriter<&UnixStream>, d: &Device) -> i32 {
         if let Some(ref key) = p.preshared_key() {
             writeln!(writer, "preshared_key={}", encode_hex(key));
         }
+        {
+            /* The suite is reported for every peer rather than only a pinned
+             * one, because a peer here always has a resolved suite: this
+             * device holds no notion of "the device's suite" to fall back to
+             * the way the Go implementation does. */
+            let name = p.tunnel.suite().name();
+            writeln!(writer, "suite={}", String::from_utf8_lossy(name));
+        }
 
         if let Some(keepalive) = p.persistent_keepalive() {
             writeln!(writer, "persistent_keepalive_interval={}", keepalive);
@@ -289,6 +297,9 @@ fn api_set_peer(
     let mut keepalive = None;
     let mut public_key = pub_key;
     let mut preshared_key = None;
+    /* Unpinned peers use the deployed suite, which is how every peer behaves
+     * until an orchestrator moves it. */
+    let mut suite: &'static crate::noise::Suite = &crate::noise::suite::LEGACY;
     let mut allowed_ips: Vec<AllowedIP> = vec![];
     while reader.read_line(&mut cmd).is_ok() {
         cmd.pop(); // remove newline if any
@@ -301,6 +312,7 @@ fn api_set_peer(
                 allowed_ips.as_slice(),
                 keepalive,
                 preshared_key,
+                suite,
             );
             allowed_ips.clear(); //clear the vector content after update
             return 0; // Done
@@ -320,6 +332,13 @@ fn api_set_peer(
                 "preshared_key" => match val.parse::<PrivateKeyBytes>() {
                     Ok(key_bytes) => preshared_key = Some(key_bytes.0),
                     Err(_) => return EINVAL,
+                },
+                /* The suite this peer initiates with, by handshake name. A
+                 * name this build does not serve is refused here rather than
+                 * failing later as an unreachable peer. */
+                "suite" => match crate::noise::suite::by_name(val.as_bytes()) {
+                    Some(s) => suite = s,
+                    None => return EINVAL,
                 },
                 "endpoint" => match val.parse::<SocketAddr>() {
                     Ok(addr) => endpoint = Some(addr),
@@ -348,6 +367,7 @@ fn api_set_peer(
                         allowed_ips.as_slice(),
                         keepalive,
                         preshared_key,
+                        suite,
                     );
                     allowed_ips.clear(); //clear the vector content after update
                     match val.parse::<PublicKeyBytes>() {

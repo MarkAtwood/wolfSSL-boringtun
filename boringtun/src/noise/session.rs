@@ -3,13 +3,26 @@
 
 use super::PacketData;
 use crate::noise::errors::WireGuardError;
+use crate::noise::suite::Suite;
 use parking_lot::Mutex;
-use wolfssl_wolfcrypt::aes::GCM;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct Session {
     pub(crate) receiving_index: u32,
     sending_index: u32,
+    /// The suite this session's traffic is encrypted under.
+    ///
+    /// Carried per session rather than per device because a session outlives
+    /// the handshake that made it, and a peer moved to another suite keeps
+    /// decrypting its in-flight packets under the suite they were sealed with.
+    suite: &'static Suite,
+    /// The two directions' AEAD keys.
+    ///
+    /// Fixed at 32 bytes while the cipher is not: every AEAD this protocol
+    /// names, AES-256-GCM and ChaCha20-Poly1305 alike, takes a 256 bit key, so
+    /// the suite supplies the algorithm and the key length is the same for all
+    /// of them. `Suite::aead_key_len` is what asserts that rather than assuming
+    /// it.
     receiving_key: [u8; 32],
     sending_key: [u8; 32],
     sending_key_counter: AtomicUsize,
@@ -28,8 +41,6 @@ impl std::fmt::Debug for Session {
 
 /// Where encrypted data resides in a data packet
 const DATA_OFFSET: usize = 16;
-/// The overhead of the AEAD
-const AEAD_SIZE: usize = 16;
 
 // Receiving buffer constants
 const WORD_SIZE: u64 = 64;
@@ -153,16 +164,29 @@ impl ReceivingKeyCounterValidator {
 
 impl Session {
     pub(super) fn new(
+        suite: &'static Suite,
         local_index: u32,
         peer_index: u32,
-        receiving_key: [u8; 32],
-        sending_key: [u8; 32],
+        receiving_key: &[u8],
+        sending_key: &[u8],
     ) -> Session {
+        /* The key-derivation output is the suite's hash length, which is longer
+         * than the AEAD key for any suite whose hash is wider than 256 bits.
+         * Taking the leading bytes is exactly HKDF-Expand for this output
+         * length, not a truncation this code invents. */
+        let n = suite.aead_key_len;
+        assert_eq!(n, 32, "this build's sessions hold a 32 byte aead key");
+        let mut recv = [0u8; 32];
+        let mut send = [0u8; 32];
+        recv.copy_from_slice(&receiving_key[..n]);
+        send.copy_from_slice(&sending_key[..n]);
+
         Session {
             receiving_index: local_index,
             sending_index: peer_index,
-            receiving_key,
-            sending_key,
+            suite,
+            receiving_key: recv,
+            sending_key: send,
             sending_key_counter: AtomicUsize::new(0),
             receiving_key_counter: Mutex::new(Default::default()),
         }
@@ -192,7 +216,7 @@ impl Session {
     /// dst - pre-allocated space to hold the encapsulating UDP packet to send over the network
     /// returns the size of the formatted packet
     pub(super) fn format_packet_data<'a>(&self, src: &[u8], dst: &'a mut [u8]) -> &'a mut [u8] {
-        if dst.len() < src.len() + super::DATA_OVERHEAD_SZ {
+        if dst.len() < src.len() + 4 + 4 + 8 + self.suite.aead_overhead {
             panic!("The destination buffer is too small");
         }
 
@@ -208,16 +232,18 @@ impl Session {
 
         // TODO: spec requires padding to 16 bytes, but actually works fine without it
         let n = {
-            let mut nonce = [0u8; 16];
-            nonce[4..12].copy_from_slice(&sending_key_counter.to_le_bytes());
-
-            let (ciphertext, tag) = data.split_at_mut(src.len());
-            let mut gcm = GCM::new().unwrap();
-            gcm.init(&self.sending_key).unwrap();
-            gcm.encrypt(src, ciphertext, &nonce, &[], &mut tag[..AEAD_SIZE])
-                .unwrap();
-
-            src.len() + AEAD_SIZE
+            /* The suite's AEAD, and a nonce of the suite's own length, so a
+             * suite naming ChaCha20-Poly1305 seals with a 12 byte nonce where
+             * AES-GCM takes 16. */
+            let overhead = self.suite.aead_overhead;
+            self.suite.seal(
+                &mut data[..src.len() + overhead],
+                &self.sending_key,
+                sending_key_counter,
+                src,
+                &[],
+            );
+            src.len() + overhead
         };
 
         &mut dst[..DATA_OFFSET + n]
@@ -233,10 +259,10 @@ impl Session {
         dst: &'a mut [u8],
     ) -> Result<&'a mut [u8], WireGuardError> {
         let ct_len = packet.encrypted_encapsulated_packet.len();
-        if ct_len < AEAD_SIZE {
+        if ct_len < self.suite.aead_overhead {
             return Err(WireGuardError::InvalidAeadTag);
         }
-        let pt_len = ct_len - AEAD_SIZE;
+        let pt_len = ct_len - self.suite.aead_overhead;
         if dst.len() < pt_len {
             // This is a very incorrect use of the library, therefore panic and not error
             panic!("The destination buffer is too small");
@@ -247,17 +273,13 @@ impl Session {
         // Don't reuse counters, in case this is a replay attack we want to quickly check the counter without running expensive decryption
         self.receiving_counter_quick_check(packet.counter)?;
 
-        let mut nonce = [0u8; 16];
-        nonce[4..12].copy_from_slice(&packet.counter.to_le_bytes());
-
-        let ciphertext = &packet.encrypted_encapsulated_packet[..pt_len];
-        let tag = &packet.encrypted_encapsulated_packet[pt_len..];
-
-        let mut gcm = GCM::new().map_err(|_| WireGuardError::InvalidAeadTag)?;
-        gcm.init(&self.receiving_key)
-            .map_err(|_| WireGuardError::InvalidAeadTag)?;
-        gcm.decrypt(ciphertext, &mut dst[..pt_len], &nonce, &[], tag)
-            .map_err(|_| WireGuardError::InvalidAeadTag)?;
+        self.suite.open(
+            &mut dst[..pt_len],
+            &self.receiving_key,
+            packet.counter,
+            packet.encrypted_encapsulated_packet,
+            &[],
+        )?;
 
         // After decryption is done, check counter again, and mark as received
         self.receiving_counter_mark(packet.counter)?;
