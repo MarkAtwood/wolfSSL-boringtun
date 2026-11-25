@@ -804,4 +804,117 @@ mod tests {
             "a non-approved algorithm reached the served set"
         );
     }
+
+    /* The vector below is published rather than computed: RFC 8439 section
+     * 2.8.2. It is the anchor under everything above. The vectors above were
+     * computed with pyca/cryptography, so they establish that wolfCrypt and
+     * pyca agree; this one establishes that what the two agree on is the
+     * algorithm the RFC defines, which no amount of agreement between two
+     * implementations can show on its own.
+     *
+     * It is checked against the primitive rather than through `Suite::seal`,
+     * and that is the whole reason it lives apart from the suite's own vectors:
+     * the RFC nonce begins 07 00 00 00, while this protocol's nonce is zero
+     * except for a counter at offset 4, so no counter this suite can be given
+     * produces it. What is under test is the cipher the suite dispatches to,
+     * driven by the RFC's own inputs.
+     *
+     * These bytes were transcribed into this tree by upstream boringtun, which
+     * used ChaCha20-Poly1305 as its only AEAD. They sat behind #[ignore] from
+     * the point wolfGuard moved to AES-GCM, because they were being fed to a
+     * cipher they do not describe. They are reinstated unchanged, against the
+     * cipher they do describe, and confirmed against pyca/cryptography on the
+     * RFC's stated inputs before being reinstated. */
+
+    /// The RFC's key.
+    const RFC_8439_KEY: [u8; 32] = [
+        0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E,
+        0x8F, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D,
+        0x9E, 0x9F,
+    ];
+
+    /// The RFC's additional authenticated data.
+    const RFC_8439_AAD: [u8; 12] = [
+        0x50, 0x51, 0x52, 0x53, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7,
+    ];
+
+    /// The RFC's nonce, which this protocol's counter-derived nonce cannot
+    /// reproduce: it begins 07 00 00 00 where ours begins with four zeros.
+    const RFC_8439_NONCE: [u8; 12] = [
+        0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+    ];
+
+    /// The RFC's plaintext, 114 bytes, which spans two ChaCha20 blocks and so
+    /// catches a keystream counter that fails to advance past the first.
+    const RFC_8439_PLAINTEXT: &[u8] = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+
+    /// The RFC's ciphertext.
+    const RFC_8439_CIPHERTEXT: [u8; 114] = [
+        0xD3, 0x1A, 0x8D, 0x34, 0x64, 0x8E, 0x60, 0xDB, 0x7B, 0x86, 0xAF, 0xBC, 0x53, 0xEF, 0x7E,
+        0xC2, 0xA4, 0xAD, 0xED, 0x51, 0x29, 0x6E, 0x08, 0xFE, 0xA9, 0xE2, 0xB5, 0xA7, 0x36, 0xEE,
+        0x62, 0xD6, 0x3D, 0xBE, 0xA4, 0x5E, 0x8C, 0xA9, 0x67, 0x12, 0x82, 0xFA, 0xFB, 0x69, 0xDA,
+        0x92, 0x72, 0x8B, 0x1A, 0x71, 0xDE, 0x0A, 0x9E, 0x06, 0x0B, 0x29, 0x05, 0xD6, 0xA5, 0xB6,
+        0x7E, 0xCD, 0x3B, 0x36, 0x92, 0xDD, 0xBD, 0x7F, 0x2D, 0x77, 0x8B, 0x8C, 0x98, 0x03, 0xAE,
+        0xE3, 0x28, 0x09, 0x1B, 0x58, 0xFA, 0xB3, 0x24, 0xE4, 0xFA, 0xD6, 0x75, 0x94, 0x55, 0x85,
+        0x80, 0x8B, 0x48, 0x31, 0xD7, 0xBC, 0x3F, 0xF4, 0xDE, 0xF0, 0x8E, 0x4B, 0x7A, 0x9D, 0xE5,
+        0x76, 0xD2, 0x65, 0x86, 0xCE, 0xC6, 0x4B, 0x61, 0x16,
+    ];
+
+    /// The RFC's Poly1305 tag.
+    const RFC_8439_TAG: [u8; 16] = [
+        0x1A, 0xE1, 0x0B, 0x59, 0x4F, 0x09, 0xE2, 0x6A, 0x7E, 0x90, 0x2E, 0xCB, 0xD0, 0x60, 0x06,
+        0x91,
+    ];
+
+    /// The cipher the ChaCha20-Poly1305 suite dispatches to has to be the one
+    /// RFC 8439 defines, byte for byte, on the RFC's own inputs.
+    #[test]
+    fn the_chacha_primitive_matches_rfc_8439() {
+        let mut ciphertext = [0u8; 114];
+        let mut tag = [0u8; 16];
+        ChaCha20Poly1305::encrypt(
+            &RFC_8439_KEY,
+            &RFC_8439_NONCE,
+            &RFC_8439_AAD,
+            RFC_8439_PLAINTEXT,
+            &mut ciphertext,
+            &mut tag,
+        )
+        .expect("the rfc 8439 inputs are valid lengths");
+        assert_eq!(
+            ciphertext, RFC_8439_CIPHERTEXT,
+            "the ciphertext does not match rfc 8439 section 2.8.2"
+        );
+        assert_eq!(tag, RFC_8439_TAG, "the tag does not match rfc 8439 section 2.8.2");
+
+        let mut plaintext = [0u8; 114];
+        ChaCha20Poly1305::decrypt(
+            &RFC_8439_KEY,
+            &RFC_8439_NONCE,
+            &RFC_8439_AAD,
+            &RFC_8439_CIPHERTEXT,
+            &RFC_8439_TAG,
+            &mut plaintext,
+        )
+        .expect("the rfc 8439 ciphertext does not open");
+        assert_eq!(&plaintext[..], RFC_8439_PLAINTEXT);
+
+        /* The additional data is authenticated, not decoration: one changed
+         * byte of it has to break the tag. */
+        let mut altered = RFC_8439_AAD;
+        altered[0] ^= 1;
+        let mut plaintext = [0u8; 114];
+        assert!(
+            ChaCha20Poly1305::decrypt(
+                &RFC_8439_KEY,
+                &RFC_8439_NONCE,
+                &altered,
+                &RFC_8439_CIPHERTEXT,
+                &RFC_8439_TAG,
+                &mut plaintext,
+            )
+            .is_err(),
+            "the tag verified over additional data the sender did not authenticate"
+        );
+    }
 }
