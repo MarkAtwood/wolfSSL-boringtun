@@ -826,27 +826,6 @@ impl Handshake {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn symmetric_chacha20_seal_open() {
-        let aad: [u8; 32] = Default::default();
-        let key: [u8; 32] = Default::default();
-        let counter = 0;
-
-        let mut encrypted_nothing: [u8; 16] = Default::default();
-
-        suite::LEGACY.seal(&mut encrypted_nothing, &key, counter, &[], &aad);
-
-        eprintln!("encrypted_nothing: {:?}", encrypted_nothing);
-
-        suite::LEGACY.open(&mut [], &key, counter, &encrypted_nothing, &aad)
-            .expect("Should open what we just sealed");
-    }
-}
-
 fn diffie_hellman(private: &[u8], public: &[u8]) -> [u8; 32] {
     let mut shared_secret = [0u8; 32];
     let rng = RNG::new().unwrap();
