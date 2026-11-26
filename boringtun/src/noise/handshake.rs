@@ -729,7 +729,24 @@ impl Handshake {
             }),
         );
 
-        self.append_mac1_and_mac2(local_index, &mut dst[..framed_len])
+        self.append_mac1_and_mac2(local_index, &mut dst[..framed_len])?;
+
+        /* The name goes on after the MACs, because it sits outside both of them
+         * and needs no MAC: altering it in flight changes the initial chaining
+         * key, so every key derived afterwards is wrong and the handshake fails
+         * to authenticate. The two frozen constructions send none and stay
+         * byte-identical to what deploys today. */
+        if !self.suite.carries_wire_name() {
+            return Ok(&mut dst[..framed_len]);
+        }
+        let name = self.suite.name();
+        let wire_len = framed_len + name.len() + 1;
+        if dst.len() < wire_len {
+            return Err(WireGuardError::DestinationBufferTooSmall);
+        }
+        dst[framed_len..framed_len + name.len()].copy_from_slice(name);
+        dst[wire_len - 1] = name.len() as u8;
+        Ok(&mut dst[..wire_len])
     }
 
     fn format_handshake_response<'a>(

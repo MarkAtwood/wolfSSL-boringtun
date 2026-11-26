@@ -179,14 +179,17 @@ impl RateLimiter {
     ) -> Result<Packet<'a>, TunnResult<'b>> {
         let packet = Tunn::parse_incoming_packet(src)?;
 
-        // Verify and rate limit handshake messages only
-        if let Packet::HandshakeInit(HandshakeInit {
-            sender_idx, suite, ..
-        })
-        | Packet::HandshakeResponse(HandshakeResponse {
-            sender_idx, suite, ..
-        }) = packet
-        {
+        /* The MAC geometry is measured over the message the suite framed, not
+         * over the datagram: a named initiation carries its name after the
+         * MACs, so measuring from the datagram's end would put mac1 inside the
+         * name. A response carries no name, so the two are equal there. */
+        let framed = match &packet {
+            Packet::HandshakeInit(p) => Some((p.sender_idx, p.suite, p.framed_len)),
+            Packet::HandshakeResponse(p) => Some((p.sender_idx, p.suite, src.len())),
+            _ => None,
+        };
+        if let Some((sender_idx, suite, framed_len)) = framed {
+            let src = &src[..framed_len];
             /* The MAC fields are located from the suite, not by subtracting two
              * hardcoded widths from the end of the packet. Those constants are
              * right only for the suite they were written for, and they are

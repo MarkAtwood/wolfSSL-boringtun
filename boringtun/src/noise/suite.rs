@@ -386,6 +386,25 @@ impl Suite {
     /// Four bytes of type, four of sender index, the ephemeral public key, the
     /// encrypted static public key, the encrypted timestamp, then mac1 and
     /// mac2. Every term but the first two comes from the suite.
+    /// Does this suite announce itself on the wire?
+    ///
+    /// A dynamic name leads with a colon; the two frozen construction strings
+    /// do not, and no legacy string can begin with one. That single character
+    /// separates the named world from the frozen one with no table.
+    pub fn carries_wire_name(&self) -> bool {
+        self.name.first() == Some(&NAME_LEAD)
+    }
+
+    /// The length an initiation of this suite has ON THE WIRE, which for a
+    /// named suite is longer than the message framed below: the name and its
+    /// length byte ride after the MACs.
+    pub fn framed_initiation_len(&self) -> usize {
+        if !self.carries_wire_name() {
+            return self.initiation_len();
+        }
+        self.initiation_len() + self.name.len() + 1
+    }
+
     pub fn initiation_len(&self) -> usize {
         4 + 4
             + self.public_key_len
@@ -493,16 +512,110 @@ pub fn by_name(name: &[u8]) -> Option<&'static Suite> {
     all().iter().copied().find(|s| s.name() == name)
 }
 
-/// Resolves an inbound initiation's length to the suite that frames it.
+/// The lead byte of every dynamic handshake name.
+pub const NAME_LEAD: u8 = b':';
+
+/// Caps an encoded name. Must equal `handshakename.MaxLen` in the Go tree and
+/// `WG_NAME_MAX_LEN` in the kernel.
+pub const NAME_MAX_LEN: usize = 96;
+
+/// The shortest syntactically possible name, a lead and three single-character
+/// fields: `:a:b:c`.
+pub const NAME_MIN_LEN: usize = 6;
+
+const NAME_FIELDS: usize = 3;
+
+/// Checks a dynamic name against the grammar.
 ///
-/// Length is a weak discriminator and this is deliberately the narrow version
-/// of the problem. It is exactly equivalent to the single-constant equality
-/// check it replaces while one suite is served, and it is correct whenever the
-/// served suites differ in message length, which these two do, 246 against 278.
-/// Two suites of equal length cannot be told apart this way, which is what
-/// [`check_no_length_collisions`] exists to catch.
-pub fn by_initiation_len(len: usize) -> Option<&'static Suite> {
-    all().iter().copied().find(|s| s.initiation_len() == len)
+/// The grammar is deliberately hostile because a name is read before anything
+/// in the packet is authenticated: mac1 is keyed on the responder's static
+/// public key, which is not secret from anyone meaning to talk to it. Must
+/// accept exactly what `handshakename.Parse` and `wg_wire_name_valid` accept.
+///
+/// Validating is not authorising: a well-formed name may still be one this
+/// build does not serve, which [`by_wire_name`] decides.
+pub fn name_valid(name: &[u8]) -> bool {
+    if name.len() > NAME_MAX_LEN || name.len() < NAME_MIN_LEN {
+        return false;
+    }
+    if name[0] != NAME_LEAD {
+        return false;
+    }
+
+    let permitted = |b: u8| {
+        b.is_ascii_uppercase()
+            || b.is_ascii_lowercase()
+            || b.is_ascii_digit()
+            || b == b'-'
+            || b == b'_'
+            || b == b'.'
+            || b == b'+'
+    };
+
+    let mut fields = 0usize;
+    let mut field_len = 0usize;
+    for &b in &name[1..] {
+        if b == NAME_LEAD {
+            if field_len == 0 {
+                return false;
+            }
+            fields += 1;
+            if fields > NAME_FIELDS {
+                return false;
+            }
+            field_len = 0;
+            continue;
+        }
+        if !permitted(b) {
+            return false;
+        }
+        field_len += 1;
+    }
+    field_len != 0 && fields + 1 == NAME_FIELDS
+}
+
+/// Splits a received initiation into the message its suite framed and the name
+/// appended after it.
+///
+/// The length is the packet's FINAL byte rather than a fixed offset from the
+/// start, because that offset is a property of the suite the name is there to
+/// identify: reading it from the front would mean needing the answer to find
+/// the question.
+pub fn split_name_tail(src: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (&len_byte, rest) = src.split_last()?;
+    let n = len_byte as usize;
+    if n < NAME_MIN_LEN || n > NAME_MAX_LEN || rest.len() < n + 1 {
+        return None;
+    }
+    let (body, name) = rest.split_at(rest.len() - n);
+    if !name_valid(name) {
+        return None;
+    }
+    Some((body, name))
+}
+
+/// Resolves an initiation's suite from the exact name bytes it carried.
+///
+/// The match is byte-exact, and a suite's precomputed initial chaining key is
+/// the hash of exactly those bytes, so a hit here means what seeds the
+/// handshake is what the peer sent rather than a re-rendering of it.
+pub fn by_wire_name(name: &[u8]) -> Option<&'static Suite> {
+    all()
+        .iter()
+        .copied()
+        .find(|s| s.carries_wire_name() && s.name() == name)
+}
+
+/// Resolves a NAMELESS initiation by its length.
+///
+/// Only the two frozen constructions reach this. Every suite added from here
+/// on carries a name, so this comparison cannot grow back into the routing
+/// table it replaced; [`check_no_length_collisions`] keeps that closed.
+pub fn nameless_by_initiation_len(len: usize) -> Option<&'static Suite> {
+    all()
+        .iter()
+        .copied()
+        .find(|s| !s.carries_wire_name() && s.initiation_len() == len)
 }
 
 /// Resolves an inbound response's length to the suite that frames it.
@@ -510,18 +623,35 @@ pub fn by_response_len(len: usize) -> Option<&'static Suite> {
     all().iter().copied().find(|s| s.response_len() == len)
 }
 
-/// Reports whether two served suites would frame messages of the same length.
+/// Reports whether the served suites leave the NAMELESS path ambiguous.
 ///
-/// A collision is not a tie to be broken, it is a suite that can never be
-/// reached: every message of that length would be decoded under whichever suite
-/// the search happens to reach first. There is nothing to check at build time,
-/// since the lengths follow from the suites' own primitives, so it is checked
-/// here and asserted by the tests.
+/// Two named suites of equal length are fine and are no longer a collision: an
+/// initiation carries its suite's name, so identical framing is not ambiguous.
+/// What must hold is that nothing makes the nameless path ambiguous, because
+/// those suites are told apart by length alone:
+///
+/// - two nameless suites may not share an initiation length, and
+/// - a named suite's framed length, its name and length byte included, may not
+///   land on a nameless suite's initiation length, or it would arrive looking
+///   nameless and fail to authenticate.
 pub fn check_no_length_collisions() -> Result<(), WireGuardError> {
     let suites = all();
     for (i, a) in suites.iter().enumerate() {
         for b in suites.iter().skip(i + 1) {
-            if a.initiation_len() == b.initiation_len() || a.response_len() == b.response_len() {
+            if !a.carries_wire_name()
+                && !b.carries_wire_name()
+                && a.initiation_len() == b.initiation_len()
+            {
+                return Err(WireGuardError::InvalidPacket);
+            }
+        }
+    }
+    for a in suites.iter() {
+        if !a.carries_wire_name() {
+            continue;
+        }
+        for b in suites.iter() {
+            if !b.carries_wire_name() && a.framed_initiation_len() == b.initiation_len() {
                 return Err(WireGuardError::InvalidPacket);
             }
         }
@@ -593,21 +723,117 @@ mod tests {
         assert_eq!(SHA384.response_len(), 189);
     }
 
+    /// An initiation is resolved by the name it carries; only the frozen pair
+    /// is resolved by length, and only because that set is closed.
     #[test]
-    fn served_suites_are_distinguishable_by_length() {
-        check_no_length_collisions().expect("the served suites collide in message length");
+    fn initiations_resolve_by_name_and_the_frozen_pair_by_length() {
+        check_no_length_collisions().expect("the served suites leave the nameless path ambiguous");
+
+        assert!(!LEGACY.carries_wire_name(), "the deployed suite must stay nameless");
+        assert!(SHA384.carries_wire_name(), "a dynamic name must lead with a colon");
+
+        // The nameless path takes the deployed suite and nothing else.
         assert_eq!(
-            by_initiation_len(246).map(|s| s.name()),
+            nameless_by_initiation_len(246).map(|s| s.name()),
             Some(LEGACY_NAME),
-            "a 246 byte initiation did not route to the deployed suite"
+            "a 246 byte nameless initiation did not resolve to the deployed suite"
         );
+        assert_eq!(nameless_by_initiation_len(247).map(|s| s.name()), None);
         assert_eq!(
-            by_initiation_len(278).map(|s| s.name()),
-            Some(SHA384_NAME)
+            nameless_by_initiation_len(278).map(|s| s.name()),
+            None,
+            "a named suite's bare length resolved on the nameless path"
         );
-        assert_eq!(by_initiation_len(247).map(|s| s.name()), None);
-        assert_eq!(by_response_len(157).map(|s| s.name()), Some(LEGACY_NAME));
-        assert_eq!(by_response_len(189).map(|s| s.name()), Some(SHA384_NAME));
+
+        // The named path takes the exact bytes, and nothing near them.
+        assert_eq!(by_wire_name(SHA384_NAME).map(|s| s.name()), Some(SHA384_NAME));
+        assert_eq!(by_wire_name(LEGACY_NAME).map(|s| s.name()), None);
+        assert_eq!(
+            by_wire_name(&SHA384_NAME[..SHA384_NAME.len() - 1]).map(|s| s.name()),
+            None,
+            "a truncated name resolved"
+        );
+
+        // The framed length is what actually arrives.
+        assert_eq!(LEGACY.framed_initiation_len(), 246);
+        assert_eq!(SHA384.framed_initiation_len(), 278 + SHA384_NAME.len() + 1);
+    }
+
+    /// The tail a sender writes is the tail a receiver reads back.
+    #[test]
+    fn the_name_tail_round_trips() {
+        let mut buf = vec![0xa5u8; SHA384.framed_initiation_len()];
+        let body_len = SHA384.initiation_len();
+        buf[body_len..body_len + SHA384_NAME.len()].copy_from_slice(SHA384_NAME);
+        let last = buf.len() - 1;
+        buf[last] = SHA384_NAME.len() as u8;
+
+        let (body, name) = split_name_tail(&buf).expect("a well-formed tail did not split");
+        assert_eq!(body.len(), body_len);
+        assert_eq!(name, SHA384_NAME);
+
+        // Malformed tails must fail rather than read past, since this runs
+        // before anything is authenticated.
+        let mut zero = buf.clone();
+        *zero.last_mut().unwrap() = 0;
+        assert!(split_name_tail(&zero).is_none(), "a zero-length tail split");
+
+        let mut over = buf.clone();
+        *over.last_mut().unwrap() = (NAME_MAX_LEN + 1) as u8;
+        assert!(split_name_tail(&over).is_none(), "an over-long tail split");
+
+        assert!(
+            split_name_tail(&buf[..SHA384_NAME.len()]).is_none(),
+            "a tail claiming the whole packet split"
+        );
+        assert!(split_name_tail(&[]).is_none(), "an empty packet split");
+    }
+
+    /// The grammar runs on an unauthenticated path, so pin it rather than
+    /// sample it. Must agree with handshakename.Parse and wg_wire_name_valid.
+    #[test]
+    fn the_name_grammar_matches_the_other_implementations() {
+        for good in [
+            &b":P-256:HKDF-SHA-256:AEAD_AES_256_GCM"[..],
+            &b":P-256:HKDF-SHA-384:AEAD_AES_256_GCM"[..],
+            &b":X25519+ML-KEM-768:HKDF-SHA-384:AEAD_AES_256_GCM"[..],
+            &b":a:b:c"[..],
+        ] {
+            assert!(name_valid(good), "the grammar rejected {:?}", good);
+        }
+        for bad in [
+            &b"Noise_IKpsk2_SECP256R1_AesGcm_SHA256"[..], // no lead
+            &b":P-256:HKDF-SHA-256"[..],                  // two fields
+            &b":P-256:HKDF:SHA:256"[..],                  // four fields
+            &b":P-256::AEAD_AES_256_GCM"[..],             // empty field
+            &b":P-256:HKDF-SHA-256:"[..],                 // empty last
+            &b":a:b"[..],                                 // too short
+            &b":P 256:HKDF-SHA-256:AEAD_AES_256_GCM"[..], // space
+            &b":P-256:HKDF-SHA-256:AEAD/AES"[..],         // slash
+        ] {
+            assert!(!name_valid(bad), "the grammar accepted {:?}", bad);
+        }
+
+        // Every byte, in a field, rather than a handful of samples.
+        for b in 0u16..256 {
+            let b = b as u8;
+            let want = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+');
+            let probe = [b':', b'a', b':', b'b', b':', b'c', b];
+            assert_eq!(
+                name_valid(&probe),
+                want,
+                "byte {:#02x} in a field",
+                b
+            );
+        }
+
+        // Exactly the cap, and one over it.
+        let mut big = vec![b'a'; NAME_MAX_LEN + 1];
+        big[0] = b':';
+        big[2] = b':';
+        big[4] = b':';
+        assert!(name_valid(&big[..NAME_MAX_LEN]), "a name of exactly the cap was rejected");
+        assert!(!name_valid(&big), "a name one byte over the cap was accepted");
     }
 
     /// The MAC fields have to land where the suite says, measured forwards.

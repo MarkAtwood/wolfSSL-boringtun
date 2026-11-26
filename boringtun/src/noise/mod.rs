@@ -88,11 +88,16 @@ const DATA_OVERHEAD_SZ: usize = 32;
 #[derive(Debug)]
 pub struct HandshakeInit<'a> {
     sender_idx: u32,
-    /// The suite this message was framed under, resolved from its length
-    /// before anything else about it was known. It is carried here because
-    /// every later step, the MAC geometry included, needs it and there is no
-    /// peer to ask yet.
+    /// The suite this message was framed under, resolved from the name the
+    /// packet carried before anything else about it was known. It is carried
+    /// here because every later step, the MAC geometry included, needs it and
+    /// there is no peer to ask yet.
     pub(crate) suite: &'static Suite,
+    /// Length of the message the suite framed, which is shorter than the
+    /// datagram when a name followed it. The MAC fields are located by
+    /// measuring from this rather than from the datagram's end, where the name
+    /// now sits.
+    pub(crate) framed_len: usize,
     /// A slice rather than a fixed-size array reference: the ephemeral public
     /// key's length is the suite's, so a type that names one length cannot
     /// hold two suites' messages.
@@ -143,26 +148,45 @@ impl Tunn {
         // Checks the type, as well as the reserved zero fields
         let packet_type = u32::from_le_bytes(src[0..4].try_into().unwrap());
 
-        /* The handshake messages are routed to a suite by their length, which
-         * is all the receiver has before it knows who is speaking. Each
-         * suite's hash and public key lengths give its messages a distinct
-         * size; two served suites sharing a length would leave one of them
-         * unreachable, which suite::check_no_length_collisions rejects. */
+        /* An initiation is told, not guessed: it carries its suite's name,
+         * because it is the one handshake message with no index to resolve. It
+         * creates the association the others look up. The two frozen
+         * constructions carry no name and are told apart by length, which is
+         * sound only because that set is closed; every suite added from here on
+         * carries a name, and suite::check_no_length_collisions keeps the
+         * nameless path unambiguous.
+         *
+         * A cookie reply reaches its suite through the peer whose index it
+         * names, below. A response does so too in the kernel tree; here it is
+         * still resolved by length, which interoperates identically because no
+         * implementation puts a name on a response. See 6ytx.51. */
         Ok(match packet_type {
             HANDSHAKE_INIT => {
-                let suite =
-                    suite::by_initiation_len(src.len()).ok_or(WireGuardError::InvalidPacket)?;
+                let (suite, body) = match suite::nameless_by_initiation_len(src.len()) {
+                    Some(s) => (s, src),
+                    None => {
+                        let (body, name) =
+                            suite::split_name_tail(src).ok_or(WireGuardError::InvalidPacket)?;
+                        let s =
+                            suite::by_wire_name(name).ok_or(WireGuardError::InvalidPacket)?;
+                        if body.len() != s.initiation_len() {
+                            return Err(WireGuardError::InvalidPacket);
+                        }
+                        (s, body)
+                    }
+                };
                 let pk = suite.public_key_len;
                 let tag = suite.aead_overhead;
                 let eph = 8 + pk;
                 let stat = eph + pk + tag;
                 let ts = stat + suite::TIMESTAMP_LEN + tag;
                 Packet::HandshakeInit(HandshakeInit {
-                    sender_idx: u32::from_le_bytes(src[4..8].try_into().unwrap()),
+                    sender_idx: u32::from_le_bytes(body[4..8].try_into().unwrap()),
                     suite,
-                    unencrypted_ephemeral: &src[8..eph],
-                    encrypted_static: &src[eph..stat],
-                    encrypted_timestamp: &src[stat..ts],
+                    framed_len: body.len(),
+                    unencrypted_ephemeral: &body[8..eph],
+                    encrypted_static: &body[eph..stat],
+                    encrypted_timestamp: &body[stat..ts],
                 })
             }
             HANDSHAKE_RESP => {
@@ -802,13 +826,15 @@ mod tests {
             let (mut my_tun, mut their_tun) = create_two_tuns_with(s);
 
             let init = create_handshake_init(&mut my_tun);
+            /* The framed length, not the layout's: a named suite writes its
+             * name and a length byte after the MACs. */
             assert_eq!(
                 init.len(),
-                s.initiation_len(),
-                "suite {:?} framed a {} byte initiation, its layout says {}",
+                s.framed_initiation_len(),
+                "suite {:?} put a {} byte initiation on the wire, framed it should be {}",
                 s,
                 init.len(),
-                s.initiation_len()
+                s.framed_initiation_len()
             );
 
             let resp = create_handshake_response(&mut their_tun, &init);
@@ -868,23 +894,27 @@ mod tests {
         }
         seen.sort_unstable();
         seen.dedup();
+        /* Still distinct here, but no longer load-bearing: a named initiation
+         * is told apart by its name, so two suites of equal length are servable
+         * together now. What must stay distinct is the NAMELESS pair, which
+         * suite::check_no_length_collisions enforces. */
         assert_eq!(seen.len(), suite::all().len(), "two suites framed the same length");
     }
 
     /// A message framed under one suite must not be accepted as the other's.
     ///
-    /// Without this, length routing would be decoration: the lengths differ,
-    /// but nothing would stop a packet of one length being parsed under the
-    /// other's field offsets.
+    /// Stripping the name is the attack this answers. A named initiation cut
+    /// down to a nameless suite's length arrives looking nameless and resolves
+    /// there, under that suite's field offsets, rather than to the suite that
+    /// produced it. It then fails to authenticate, because the transcript was
+    /// begun under a name this one does not hash. That is what self-binding
+    /// means in practice, and it is why the name needs no MAC.
     #[test]
     fn a_suites_message_does_not_parse_as_another() {
         let (mut my_tun, _) = create_two_tuns_with(&suite::SHA384);
         let init = create_handshake_init(&mut my_tun);
-        assert_eq!(init.len(), suite::SHA384.initiation_len());
+        assert_eq!(init.len(), suite::SHA384.framed_initiation_len());
 
-        /* Truncated to the deployed suite's length, it is a well-formed length
-         * for the other suite and must route there rather than to the one that
-         * produced it. */
         let truncated = &init[..suite::LEGACY.initiation_len()];
         match Tunn::parse_incoming_packet(truncated).expect("truncation did not parse") {
             Packet::HandshakeInit(p) => assert!(
