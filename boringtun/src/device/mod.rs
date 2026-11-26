@@ -50,6 +50,21 @@ use tun::TunSocket;
 
 use dev_lock::{Lock, LockReadGuard};
 
+/// Requesting the `fips` feature against a wolfSSL that is not a FIPS build
+/// used to fail with a bare "cannot find `fips` in `wolfssl_wolfcrypt`",
+/// because the wrapper gates its fips module on cfg(fips) from its own build
+/// script. Say what is actually wrong instead.
+#[cfg(all(feature = "fips", not(wolfssl_fips)))]
+const _: () = {
+    compile_error!(
+        "the `fips` feature needs a FIPS build of wolfSSL: wolfssl-wolfcrypt \
+         gates its `fips` module on cfg(fips), which its build script sets \
+         only when the library defines HAVE_FIPS. Build against a FIPS \
+         wolfSSL, or set WOLFSSL_INCLUDE_DIR to the matching headers, or drop \
+         the feature."
+    );
+};
+
 const HANDSHAKE_RATE_LIMIT: u64 = 100; // The number of handshakes per second we can tolerate before using cookies
 
 const MAX_UDP_SIZE: usize = (1 << 16) - 1;
@@ -168,7 +183,7 @@ struct ThreadData {
 
 impl DeviceHandle {
     pub fn new(name: &str, config: DeviceConfig) -> Result<DeviceHandle, Error> {
-        #[cfg(feature = "fips")]
+        #[cfg(all(feature = "fips", wolfssl_fips))]
         {
             wolfssl_wolfcrypt::fips::set_private_key_read_enable(1);
             /* Force RNG to set SetSeed callback before it is used internally. */
@@ -210,7 +225,7 @@ impl DeviceHandle {
     }
 
     fn event_loop(_i: usize, device: &Lock<Device>) {
-        #[cfg(feature = "fips")]
+        #[cfg(all(feature = "fips", wolfssl_fips))]
         {
             wolfssl_wolfcrypt::fips::set_private_key_read_enable(1);
             /* Force RNG to set SetSeed callback before it is used internally. */
