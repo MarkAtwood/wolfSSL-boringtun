@@ -618,11 +618,6 @@ pub fn nameless_by_initiation_len(len: usize) -> Option<&'static Suite> {
         .find(|s| !s.carries_wire_name() && s.initiation_len() == len)
 }
 
-/// Resolves an inbound response's length to the suite that frames it.
-pub fn by_response_len(len: usize) -> Option<&'static Suite> {
-    all().iter().copied().find(|s| s.response_len() == len)
-}
-
 /// Reports whether the served suites leave the NAMELESS path ambiguous.
 ///
 /// Two named suites of equal length are fine and are no longer a collision: an

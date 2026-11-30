@@ -78,7 +78,7 @@ pub struct Tunn {
 
 type MessageType = u32;
 const HANDSHAKE_INIT: MessageType = 1;
-const HANDSHAKE_RESP: MessageType = 2;
+pub(crate) const HANDSHAKE_RESP: MessageType = 2;
 const COOKIE_REPLY: MessageType = 3;
 const DATA: MessageType = 4;
 
@@ -140,7 +140,23 @@ pub enum Packet<'a> {
 
 impl Tunn {
     #[inline(always)]
-    pub fn parse_incoming_packet(src: &[u8]) -> Result<Packet, WireGuardError> {
+    /// Parses a datagram.
+    ///
+    /// `response_suite` is the suite of the handshake a RESPONSE belongs to,
+    /// which the caller resolves from the index the response names. It is not
+    /// inferred from the message's length: a response says which handshake it
+    /// answers, so the suite is a property of that handshake and asking the
+    /// packet's size about it is guessing. A response with no suite supplied,
+    /// or one whose framing does not match the suite supplied, is rejected.
+    ///
+    /// An initiation needs none: it carries its suite's name, being the one
+    /// message with no index to resolve because it creates the association the
+    /// others look up. A cookie reply and a data packet need none either, since
+    /// both reach their suite through the peer whose index they name.
+    pub fn parse_incoming_packet<'a>(
+        src: &'a [u8],
+        response_suite: Option<&'static Suite>,
+    ) -> Result<Packet<'a>, WireGuardError> {
         if src.len() < 4 {
             return Err(WireGuardError::InvalidPacket);
         }
@@ -156,10 +172,10 @@ impl Tunn {
          * carries a name, and suite::check_no_length_collisions keeps the
          * nameless path unambiguous.
          *
-         * A cookie reply reaches its suite through the peer whose index it
-         * names, below. A response does so too in the kernel tree; here it is
-         * still resolved by length, which interoperates identically because no
-         * implementation puts a name on a response. See 6ytx.51. */
+         * A response and a cookie reply both reach their suite through the
+         * handshake or peer whose index they name, which is readable at a fixed
+         * offset under every suite. That is why only the initiation carries a
+         * name. */
         Ok(match packet_type {
             HANDSHAKE_INIT => {
                 let (suite, body) = match suite::nameless_by_initiation_len(src.len()) {
@@ -190,8 +206,10 @@ impl Tunn {
                 })
             }
             HANDSHAKE_RESP => {
-                let suite =
-                    suite::by_response_len(src.len()).ok_or(WireGuardError::InvalidPacket)?;
+                let suite = response_suite.ok_or(WireGuardError::InvalidPacket)?;
+                if src.len() != suite.response_len() {
+                    return Err(WireGuardError::InvalidPacket);
+                }
                 let pk = suite.public_key_len;
                 let eph = 12 + pk;
                 let nothing = eph + suite.aead_overhead;
@@ -221,6 +239,14 @@ impl Tunn {
             }),
             _ => return Err(WireGuardError::InvalidPacket),
         })
+    }
+
+    /// The suite this tunnel's handshake runs under.
+    ///
+    /// The device needs this to resolve an inbound response, whose suite is a
+    /// property of the handshake it answers rather than of its own length.
+    pub(crate) fn handshake_suite(&self) -> &'static Suite {
+        self.handshake.suite()
     }
 
     pub fn is_expired(&self) -> bool {
@@ -358,9 +384,11 @@ impl Tunn {
         }
 
         let mut cookie = [0u8; COOKIE_REPLY_SZ];
+        /* This tunnel's own handshake is the one any response would answer,
+         * so the suite comes from it rather than from the datagram's length. */
         let packet = match self
             .rate_limiter
-            .verify_packet(src_addr, datagram, &mut cookie)
+            .verify_packet(src_addr, datagram, &mut cookie, Some(self.handshake.suite()))
         {
             Ok(packet) => packet,
             Err(TunnResult::WriteToNetwork(cookie)) => {
@@ -807,7 +835,7 @@ mod tests {
         } else {
             unreachable!();
         };
-        let packet = Tunn::parse_incoming_packet(packet_data).unwrap();
+        let packet = Tunn::parse_incoming_packet(packet_data, None).unwrap();
         assert!(matches!(packet, Packet::HandshakeInit(_)));
     }
 
@@ -880,7 +908,7 @@ mod tests {
 
             /* Parsed with no knowledge of the sender: the suite comes back out
              * of the packet's own length. */
-            match Tunn::parse_incoming_packet(&init).expect("initiation did not parse") {
+            match Tunn::parse_incoming_packet(&init, None).expect("initiation did not parse") {
                 Packet::HandshakeInit(p) => assert!(
                     std::ptr::eq(p.suite, s),
                     "a {} byte initiation routed to {:?}, want {:?}",
@@ -916,7 +944,7 @@ mod tests {
         assert_eq!(init.len(), suite::SHA384.framed_initiation_len());
 
         let truncated = &init[..suite::LEGACY.initiation_len()];
-        match Tunn::parse_incoming_packet(truncated).expect("truncation did not parse") {
+        match Tunn::parse_incoming_packet(truncated, None).expect("truncation did not parse") {
             Packet::HandshakeInit(p) => assert!(
                 std::ptr::eq(p.suite, &*suite::LEGACY),
                 "a 246 byte packet routed to {:?}",
@@ -929,7 +957,7 @@ mod tests {
         let mut odd = init.clone();
         odd.push(0);
         assert!(
-            Tunn::parse_incoming_packet(&odd).is_err(),
+            Tunn::parse_incoming_packet(&odd, None).is_err(),
             "a {} byte packet, which no suite frames, was accepted",
             odd.len()
         );
@@ -968,7 +996,7 @@ mod tests {
             let mut dst = vec![0u8; 2048];
             let limiter = RateLimiter::new(&x25519::dh_make_pub(&x25519::dh_generate()), 10);
             assert!(
-                limiter.verify_packet(None, &tampered, &mut dst).is_err(),
+                limiter.verify_packet(None, &tampered, &mut dst, None).is_err(),
                 "suite {:?}: a tampered mac1 was accepted",
                 s
             );
@@ -989,7 +1017,7 @@ mod tests {
     fn handshake_init() {
         let (mut my_tun, _their_tun) = create_two_tuns();
         let init = create_handshake_init(&mut my_tun);
-        let packet = Tunn::parse_incoming_packet(&init).unwrap();
+        let packet = Tunn::parse_incoming_packet(&init, None).unwrap();
         assert!(matches!(packet, Packet::HandshakeInit(_)));
     }
 
@@ -998,8 +1026,49 @@ mod tests {
         let (mut my_tun, mut their_tun) = create_two_tuns();
         let init = create_handshake_init(&mut my_tun);
         let resp = create_handshake_response(&mut their_tun, &init);
-        let packet = Tunn::parse_incoming_packet(&resp).unwrap();
+        /* The suite is taken from the tunnel that will consume the response,
+         * which is the initiator, because a response's suite belongs to the
+         * handshake it answers. That is what the device resolves from the
+         * index the response names. */
+        let packet =
+            Tunn::parse_incoming_packet(&resp, Some(my_tun.handshake_suite())).unwrap();
         assert!(matches!(packet, Packet::HandshakeResponse(_)));
+    }
+
+    /// A response cannot be parsed without being told its suite, and cannot be
+    /// parsed under the wrong one.
+    ///
+    /// This is the property that replaces resolution by length: a response
+    /// arriving with no handshake to attribute it to is unparseable rather than
+    /// guessed at from its size.
+    #[test]
+    fn a_response_needs_the_suite_of_the_handshake_it_answers() {
+        let (mut my_tun, mut their_tun) = create_two_tuns();
+        let init = create_handshake_init(&mut my_tun);
+        let resp = create_handshake_response(&mut their_tun, &init);
+
+        assert!(
+            Tunn::parse_incoming_packet(&resp, None).is_err(),
+            "a response parsed with no suite supplied"
+        );
+
+        /* Under a suite whose response length differs, the framing check must
+         * reject it rather than mis-slice the fields. */
+        let other = suite::all()
+            .iter()
+            .copied()
+            .find(|s| s.response_len() != my_tun.handshake_suite().response_len());
+        if let Some(other) = other {
+            assert!(
+                Tunn::parse_incoming_packet(&resp, Some(other)).is_err(),
+                "a response parsed under a suite that frames a different length"
+            );
+        }
+
+        assert!(
+            Tunn::parse_incoming_packet(&resp, Some(my_tun.handshake_suite())).is_ok(),
+            "a response did not parse under its own handshake's suite"
+        );
     }
 
     #[test]
@@ -1008,7 +1077,7 @@ mod tests {
         let init = create_handshake_init(&mut my_tun);
         let resp = create_handshake_response(&mut their_tun, &init);
         let keepalive = parse_handshake_resp(&mut my_tun, &resp);
-        let packet = Tunn::parse_incoming_packet(&keepalive).unwrap();
+        let packet = Tunn::parse_incoming_packet(&keepalive, None).unwrap();
         assert!(matches!(packet, Packet::PacketData(_)));
     }
 
@@ -1050,7 +1119,7 @@ mod tests {
         let (mut my_tun, _their_tun) = create_two_tuns();
 
         let init = create_handshake_init(&mut my_tun);
-        let packet = Tunn::parse_incoming_packet(&init).unwrap();
+        let packet = Tunn::parse_incoming_packet(&init, None).unwrap();
         assert!(matches!(packet, Packet::HandshakeInit(_)));
 
         mock_instant::MockClock::advance(REKEY_TIMEOUT);

@@ -176,8 +176,9 @@ impl RateLimiter {
         src_addr: Option<IpAddr>,
         src: &'a [u8],
         dst: &'b mut [u8],
+        response_suite: Option<&'static Suite>,
     ) -> Result<Packet<'a>, TunnResult<'b>> {
-        let packet = Tunn::parse_incoming_packet(src)?;
+        let packet = Tunn::parse_incoming_packet(src, response_suite)?;
 
         /* The MAC geometry is measured over the message the suite framed, not
          * over the datagram: a named initiation carries its name after the

@@ -638,11 +638,43 @@ impl Device {
                     unsafe { &mut *(&mut t.src_buf[..] as *mut [u8] as *mut [MaybeUninit<u8>]) };
                 while let Ok((packet_len, addr)) = udp.recv_from(src_buf) {
                     let packet = &t.src_buf[..packet_len];
+
+                    /* A response's suite comes from the handshake it answers,
+                     * not from its length.
+                     *
+                     * Type, sender and receiver sit at offsets 0, 4 and 8 under
+                     * every suite, so the index is readable before the framing
+                     * is known. That is what lets this be told rather than
+                     * guessed, and it is the same resolution the kernel does.
+                     *
+                     * It happens before the rate limiter because mac1's own
+                     * length is a property of the suite, so there is nothing to
+                     * verify until the suite is known. Reordering costs nothing
+                     * as DoS protection: a hashmap probe is cheaper than a MAC,
+                     * and an unknown index is rejected without either.
+                     *
+                     * The peer is locked only to read the suite and released
+                     * at once. The lock is taken again further down, which is
+                     * sequential rather than nested, and a handshake's suite
+                     * does not change under it. */
+                    let response_suite = if packet.len() >= 12
+                        && u32::from_le_bytes(packet[0..4].try_into().unwrap())
+                            == noise::HANDSHAKE_RESP
+                    {
+                        let receiver = u32::from_le_bytes(packet[8..12].try_into().unwrap());
+                        d.peers_by_idx
+                            .get(&(receiver >> 8))
+                            .map(|p| p.lock().tunnel.handshake_suite())
+                    } else {
+                        None
+                    };
+
                     // The rate limiter initially checks mac1 and mac2, and optionally asks to send a cookie
                     let parsed_packet = match rate_limiter.verify_packet(
                         Some(addr.as_socket().unwrap().ip()),
                         packet,
                         &mut t.dst_buf,
+                        response_suite,
                     ) {
                         Ok(packet) => packet,
                         Err(TunnResult::WriteToNetwork(cookie)) => {
