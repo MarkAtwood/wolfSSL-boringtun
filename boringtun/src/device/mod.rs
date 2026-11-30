@@ -38,7 +38,7 @@ use std::thread::JoinHandle;
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::{self, parse_handshake_anon};
 use crate::noise::rate_limiter::RateLimiter;
-use crate::noise::{Packet, Tunn, TunnResult};
+use crate::noise::{Packet, Tunn, TunnResult, HANDSHAKE_RESP};
 use crate::x25519;
 use allowed_ips::AllowedIps;
 use parking_lot::Mutex;
@@ -658,10 +658,11 @@ impl Device {
                      * sequential rather than nested, and a handshake's suite
                      * does not change under it. */
                     let response_suite = if packet.len() >= 12
-                        && u32::from_le_bytes(packet[0..4].try_into().unwrap())
-                            == noise::HANDSHAKE_RESP
+                        && u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]])
+                            == HANDSHAKE_RESP
                     {
-                        let receiver = u32::from_le_bytes(packet[8..12].try_into().unwrap());
+                        let receiver =
+                            u32::from_le_bytes([packet[8], packet[9], packet[10], packet[11]]);
                         d.peers_by_idx
                             .get(&(receiver >> 8))
                             .map(|p| p.lock().tunnel.handshake_suite())
