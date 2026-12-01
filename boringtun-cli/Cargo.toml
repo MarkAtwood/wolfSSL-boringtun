@@ -16,6 +16,13 @@ tracing = "0.1.40"
 tracing-subscriber = "0.3.9"
 tracing-appender = "0.2.1"
 
+[features]
+# Builds the CLI against a boringtun that serves stock WireGuard's suite,
+# which needs X25519, BLAKE2s and ChaCha20-Poly1305. None of the three is FIPS
+# approved, so they are absent from a default build rather than present and
+# unused. Mirrors the Go tree's `stockinterop` build tag.
+stock-interop = ["boringtun/stock-interop"]
+
 [dependencies.boringtun]
 version = "0.7.0"
 path = "../boringtun"

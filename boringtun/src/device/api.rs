@@ -157,6 +157,15 @@ impl Device {
 #[allow(unused_must_use)]
 fn api_get(writer: &mut BufWriter<&UnixStream>, d: &Device) -> i32 {
     // get command requires an empty line, but there is no reason to be religious about it
+    /* Reported BEFORE the identity and the peers, which is the order it has
+     * to be SET in: the curve is known before the key is derived under it. A
+     * configuration read back and re-applied therefore works. */
+    writeln!(
+        writer,
+        "local_suite={}",
+        String::from_utf8_lossy(d.local_suite().name())
+    );
+
     if let Some(ref k) = d.key_pair {
         writeln!(writer, "own_public_key={}", encode_hex(&k.1));
     }
@@ -243,6 +252,25 @@ fn api_set(reader: &mut BufReader<&UnixStream>, d: &mut LockReadGuard<Device>) -
                             }
                             Err(_) => return EINVAL,
                         },
+                        /* The suite this device's own static identity is on.
+                         *
+                         * It MUST come before private_key, because the key
+                         * exchange is identity: the curve has to be known
+                         * before the public key is derived from the private
+                         * one. Setting it after would derive the identity
+                         * under the previous suite and then silently disagree
+                         * with every peer. Refused rather than reordered,
+                         * because a configuration that depends on line order
+                         * should say so. */
+                        "local_suite" => match crate::noise::suite::by_name(val.as_bytes()) {
+                            Some(s) => {
+                                if device.has_identity() {
+                                    return EINVAL;
+                                }
+                                device.set_local_suite(s);
+                            }
+                            None => return EINVAL,
+                        },
                         "listen_port" => match val.parse::<u16>() {
                             Ok(port) => match device.open_listen_socket(port) {
                                 Ok(()) => {}
@@ -303,9 +331,13 @@ fn api_set_peer(
     let mut keepalive = None;
     let mut public_key = pub_key;
     let mut preshared_key = None;
-    /* Unpinned peers use the deployed suite, which is how every peer behaves
-     * until an orchestrator moves it. */
-    let mut suite: &'static crate::noise::Suite = &crate::noise::suite::LEGACY;
+    /* An unpinned peer follows the DEVICE's own suite, which is how every peer
+     * behaves until an orchestrator moves it.
+     *
+     * This was the deployed suite as a constant, which is the same thing on a
+     * P-256 device and wrong on any other: the key exchange is identity, so a
+     * peer left on a suite naming another curve could never be spoken to. */
+    let mut suite: &'static crate::noise::Suite = d.local_suite();
     let mut allowed_ips: Vec<AllowedIP> = vec![];
     while reader.read_line(&mut cmd).is_ok() {
         cmd.pop(); // remove newline if any

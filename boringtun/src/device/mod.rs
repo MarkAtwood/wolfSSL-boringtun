@@ -497,6 +497,28 @@ impl Device {
         Ok(())
     }
 
+    /// The suite this device's own identity is on.
+    pub(crate) fn local_suite(&self) -> &'static crate::noise::Suite {
+        self.local_suite
+    }
+
+    /// Is a static identity already installed?
+    ///
+    /// The local suite cannot change under one: its curve is what the identity
+    /// IS, so changing it would leave a key that no suite on the device can
+    /// use.
+    fn has_identity(&self) -> bool {
+        self.key_pair.is_some()
+    }
+
+    /// The suite this device's own identity is on.
+    ///
+    /// Only meaningful before a private key is set, which is why the UAPI
+    /// refuses it afterwards.
+    fn set_local_suite(&mut self, suite: &'static crate::noise::Suite) {
+        self.local_suite = suite;
+    }
+
     fn set_key(
         &mut self,
         private_key: [u8; handshake::PRIVATE_KEY_LEN],
