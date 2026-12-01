@@ -7,7 +7,7 @@
 
 //! C bindings for the BoringTun library
 use super::noise::{Tunn, TunnResult};
-use crate::x25519;
+use crate::p256;
 use base64::{decode, encode};
 use hex::encode as encode_hex;
 use libc::{raise, SIGSEGV};
@@ -122,16 +122,26 @@ pub struct wg_public_key {
 #[no_mangle]
 pub extern "C" fn x25519_secret_key() -> x25519_key {
     x25519_key {
-        key: x25519::dh_generate(),
+        key: p256::dh_generate(),
     }
 }
 
 /// Computes a public key from a secret key.
 #[no_mangle]
 pub extern "C" fn x25519_public_key(private_key: x25519_key) -> wg_public_key {
-    wg_public_key {
-        key: x25519::dh_make_pub(&private_key.key),
-    }
+    /* The C struct is a fixed 65 bytes and stays that way: changing it would
+     * break the ABI for every caller. An FFI-configured device is a P-256
+     * device, so the key this derives is exactly that long, and the copy
+     * asserts it rather than silently truncating a shorter one. */
+    let derived = p256::dh_make_pub(&private_key.key);
+    let mut key = [0u8; crate::noise::handshake::PUBLIC_KEY_LEN];
+    assert_eq!(
+        derived.len(),
+        key.len(),
+        "the ffi public key struct is sized for P-256"
+    );
+    key.copy_from_slice(derived.as_bytes());
+    wg_public_key { key }
 }
 
 /// Returns the base64 encoding of a PRIVATE key as a UTF8 C-string.
@@ -331,7 +341,11 @@ pub unsafe extern "C" fn new_tunnel(
         Some(keep_alive)
     };
 
-    let tunnel = Box::new(Mutex::new(Tunn::new(
+    /* Tunn::new can now fail, because the key exchange is the suite's and a
+     * key it cannot use is an error rather than a panic. The FFI has no error
+     * channel here, so a null pointer is the refusal, which is what every
+     * other failure in this function already returns. */
+    let tunn = match Tunn::new(
         &crate::noise::suite::LEGACY,
         private_key,
         public_key,
@@ -339,7 +353,11 @@ pub unsafe extern "C" fn new_tunnel(
         keep_alive,
         index,
         None,
-    )));
+    ) {
+        Ok(t) => t,
+        Err(_) => return ptr::null_mut(),
+    };
+    let tunnel = Box::new(Mutex::new(tunn));
 
     PANIC_HOOK.call_once(|| {
         // FFI won't properly unwind on panic, but it will if we cause a segmentation fault

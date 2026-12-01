@@ -3,6 +3,8 @@
 
 pub mod errors;
 pub mod handshake;
+pub mod dh;
+pub mod publickey;
 pub mod rate_limiter;
 
 pub mod suite;
@@ -13,9 +15,10 @@ mod timers;
 
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::Handshake;
+use crate::noise::publickey::PublicKey;
 use crate::noise::rate_limiter::RateLimiter;
 use crate::noise::timers::{TimerName, Timers};
-use crate::x25519;
+use crate::p256;
 
 use std::collections::VecDeque;
 use std::convert::TryInto;
@@ -291,15 +294,18 @@ impl Tunn {
     pub fn new(
         suite: &'static Suite,
         static_private: [u8; handshake::PRIVATE_KEY_LEN],
-        peer_static_public: [u8; handshake::PUBLIC_KEY_LEN],
+        peer_static_public: PublicKey,
         preshared_key: Option<[u8; handshake::SHARED_SECRET_KEY_LEN]>,
         persistent_keepalive: Option<u16>,
         index: u32,
         rate_limiter: Option<Arc<RateLimiter>>,
-    ) -> Self {
-        let static_public = x25519::dh_make_pub(&static_private);
+    ) -> Result<Self, WireGuardError> {
+        /* The public key comes from the SUITE's key exchange. This used to call
+         * a function named x25519 that computed P-256, which was harmless only
+         * while every suite was on that curve. */
+        let static_public = (suite.dh().public)(&static_private)?;
 
-        Tunn {
+        Ok(Tunn {
             handshake: Handshake::new(
                 suite,
                 static_private,
@@ -307,7 +313,7 @@ impl Tunn {
                 peer_static_public,
                 index << 8,
                 preshared_key,
-            ),
+            )?,
             sessions: Default::default(),
             current: Default::default(),
             tx_bytes: Default::default(),
@@ -319,25 +325,26 @@ impl Tunn {
             rate_limiter: rate_limiter.unwrap_or_else(|| {
                 Arc::new(RateLimiter::new(&static_public, PEER_HANDSHAKE_RATE_LIMIT))
             }),
-        }
+        })
     }
 
     /// Update the private key and clear existing sessions
     pub fn set_static_private(
         &mut self,
         static_private: [u8; handshake::PRIVATE_KEY_LEN],
-        static_public: [u8; handshake::PUBLIC_KEY_LEN],
+        static_public: PublicKey,
         rate_limiter: Option<Arc<RateLimiter>>,
-    ) {
+    ) -> Result<(), WireGuardError> {
         self.timers.should_reset_rr = rate_limiter.is_none();
         self.rate_limiter = rate_limiter.unwrap_or_else(|| {
             Arc::new(RateLimiter::new(&static_public, PEER_HANDSHAKE_RATE_LIMIT))
         });
         self.handshake
-            .set_static_private(static_private, static_public);
+            .set_static_private(static_private, static_public)?;
         for s in &mut self.sessions {
             *s = None;
         }
+        Ok(())
     }
 
     /// Encapsulate a single packet from the tunnel interface.
@@ -695,12 +702,12 @@ mod tests {
     use rand_core::{OsRng, RngCore};
 
     fn create_two_tuns() -> (Tunn, Tunn) {
-        let my_secret_key = x25519::dh_generate();
-        let my_public_key = x25519::dh_make_pub(&my_secret_key);
+        let my_secret_key = p256::dh_generate();
+        let my_public_key = p256::dh_make_pub(&my_secret_key);
         let my_idx = OsRng.next_u32();
 
-        let their_secret_key = x25519::dh_generate();
-        let their_public_key = x25519::dh_make_pub(&their_secret_key);
+        let their_secret_key = p256::dh_generate();
+        let their_public_key = p256::dh_make_pub(&their_secret_key);
         let their_idx = OsRng.next_u32();
 
         let my_tun = Tunn::new(
@@ -711,7 +718,8 @@ mod tests {
             None,
             my_idx,
             None,
-        );
+        )
+        .expect("a legacy tunnel is buildable");
 
         let their_tun = Tunn::new(
             &suite::LEGACY,
@@ -721,7 +729,8 @@ mod tests {
             None,
             their_idx,
             None,
-        );
+        )
+        .expect("a legacy tunnel is buildable");
 
         (my_tun, their_tun)
     }
@@ -729,12 +738,18 @@ mod tests {
     /// Two tunnels configured for the same named suite, which is how an
     /// orchestrator moves a pair of peers onto a new suite together.
     fn create_two_tuns_with(suite: &'static Suite) -> (Tunn, Tunn) {
-        let my_secret_key = x25519::dh_generate();
-        let my_public_key = x25519::dh_make_pub(&my_secret_key);
+        /* Keys from the SUITE's key exchange, not a fixed curve. This helper
+         * generated P-256 pairs for every suite, which was invisible while
+         * every suite was on P-256 and became three failing tests the moment
+         * one was not: a well formed key on the wrong curve, refused for an
+         * entirely correct reason. Key material is a property of the suite,
+         * because the key exchange is identity. */
+        let my_secret_key = (suite.dh().generate)().expect("a suite can generate its own key");
+        let my_public_key = (suite.dh().public)(&my_secret_key).expect("public key");
         let my_idx = OsRng.next_u32();
 
-        let their_secret_key = x25519::dh_generate();
-        let their_public_key = x25519::dh_make_pub(&their_secret_key);
+        let their_secret_key = (suite.dh().generate)().expect("a suite can generate its own key");
+        let their_public_key = (suite.dh().public)(&their_secret_key).expect("public key");
         let their_idx = OsRng.next_u32();
 
         (
@@ -746,7 +761,8 @@ mod tests {
                 None,
                 my_idx,
                 None,
-            ),
+            )
+            .expect("a tunnel under a served suite is buildable"),
             Tunn::new(
                 suite,
                 their_secret_key,
@@ -755,8 +771,83 @@ mod tests {
                 None,
                 their_idx,
                 None,
-            ),
+            )
+            .expect("a tunnel under a served suite is buildable"),
         )
+    }
+
+    /// A whole handshake under stock WireGuard's suite, on X25519.
+    ///
+    /// The first exchange in this tree on any curve but P-256, and the thing
+    /// the key exchange slot and the length-carrying public key were for. Every
+    /// piece is stock's: BLAKE2s-256 transcript, HMAC-BLAKE2s derivation, keyed
+    /// BLAKE2s-128 MAC fields, ChaCha20-Poly1305, X25519 static and ephemeral
+    /// keys, and stock's identifier in the opening hash.
+    ///
+    /// It asserts the framed lengths too, because those are the numbers
+    /// MEASURED on the wire between the in-tree kernel module and upstream
+    /// wireguard-go in 6ytx.49.1. Getting a handshake to complete against
+    /// ourselves while framing the wrong length is exactly the failure this
+    /// epic has hit before.
+    ///
+    /// What it does NOT prove is interoperation. Two of our own tunnels agree
+    /// with each other by construction. That proof is a rig row, and it needs
+    /// the stock suite in all() and the cookie reply fixed first.
+    #[test]
+    fn a_stock_handshake_completes_on_x25519() {
+        let suite: &'static Suite = &suite::STOCK;
+
+        let apriv = (suite.dh().generate)().expect("x25519 key");
+        let bpriv = (suite.dh().generate)().expect("x25519 key");
+        let apub = (suite.dh().public)(&apriv).expect("x25519 public");
+        let bpub = (suite.dh().public)(&bpriv).expect("x25519 public");
+        assert_eq!(apub.len(), 32, "a stock static key is 32 bytes");
+
+        let mut initiator = Tunn::new(suite, apriv, bpub, None, None, 1, None)
+            .expect("an x25519 tunnel is buildable");
+        let mut responder = Tunn::new(suite, bpriv, apub, None, None, 2, None)
+            .expect("an x25519 tunnel is buildable");
+
+        let mut buf = vec![0u8; 2048];
+        let init = match initiator.encapsulate(&[], &mut buf) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("expected an initiation, got {:?}", other),
+        };
+        assert_eq!(init.len(), 148, "stock frames a 148 byte initiation");
+
+        let mut buf2 = vec![0u8; 2048];
+        let resp = match responder.decapsulate(None, &init, &mut buf2) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("expected a response, got {:?}", other),
+        };
+        assert_eq!(resp.len(), 92, "stock frames a 92 byte response");
+
+        let mut buf3 = vec![0u8; 2048];
+        match initiator.decapsulate(None, &resp, &mut buf3) {
+            TunnResult::WriteToNetwork(keepalive) => {
+                /* The session is up; the initiator answers with a keepalive,
+                 * which is an empty payload through the suite's AEAD. */
+                assert!(!keepalive.is_empty());
+            }
+            other => panic!("the response did not complete the handshake: {:?}", other),
+        }
+
+        /* And real traffic through the established session, which is the only
+         * thing that proves the derived keys agree. A genuine IPv4 packet,
+         * because decapsulate routes on the version nibble and answers
+         * InvalidPacket to anything that is not one. */
+        let payload = create_ipv4_udp_packet();
+        let mut tx = vec![0u8; 2048];
+        let data = match initiator.encapsulate(&payload, &mut tx) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            other => panic!("expected data, got {:?}", other),
+        };
+        let mut rx = vec![0u8; 2048];
+        match responder.decapsulate(None, &data, &mut rx) {
+            TunnResult::WriteToTunnelV4(got, _) => assert_eq!(got, &payload[..]),
+            TunnResult::Done => panic!("the data packet was dropped"),
+            other => panic!("expected the payload back, got {:?}", other),
+        }
     }
 
     fn create_handshake_init(tun: &mut Tunn) -> Vec<u8> {
@@ -979,14 +1070,14 @@ mod tests {
             let mac1_off = s.mac1_offset(init.len());
             assert_eq!(
                 init.len() - mac1_off,
-                2 * s.hash_len,
+                2 * s.mac_len,
                 "suite {:?}: the mac fields are not two hashes wide",
                 s
             );
             /* The field is actually written, rather than left zero where a
              * wrong offset would have put it. */
             assert!(
-                init[mac1_off..mac1_off + s.hash_len].iter().any(|b| *b != 0),
+                init[mac1_off..mac1_off + s.mac_len].iter().any(|b| *b != 0),
                 "suite {:?}: mac1's field is still zero, so mac1 went elsewhere",
                 s
             );
@@ -994,7 +1085,7 @@ mod tests {
             let mut tampered = init.clone();
             tampered[mac1_off] ^= 0x01;
             let mut dst = vec![0u8; 2048];
-            let limiter = RateLimiter::new(&x25519::dh_make_pub(&x25519::dh_generate()), 10);
+            let limiter = RateLimiter::new(&p256::dh_make_pub(&p256::dh_generate()), 10);
             assert!(
                 limiter.verify_packet(None, &tampered, &mut dst, None).is_err(),
                 "suite {:?}: a tampered mac1 was accepted",

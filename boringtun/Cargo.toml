@@ -17,6 +17,11 @@ edition = "2018"
 default = []
 device = ["socket2", "thiserror"]
 fips = []
+# Serves stock WireGuard's suite, which needs X25519, BLAKE2s and
+# ChaCha20-Poly1305. None of the three is FIPS approved, so they are absent
+# from a default build rather than present and unused. Mirrors the Go tree's
+# `stockinterop` build tag.
+stock-interop = []
 jni-bindings = ["ffi-bindings", "jni"]
 ffi-bindings = ["tracing-subscriber"]
 # mocks std::time::Instant with mock_instant

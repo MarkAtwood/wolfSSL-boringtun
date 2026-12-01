@@ -19,25 +19,27 @@ pub(crate) mod sleepyinstant;
 
 pub(crate) mod serialization;
 
-pub mod x25519 {
-    use wolfssl_wolfcrypt::ecc::ECC;
-    use wolfssl_wolfcrypt::random::RNG;
+/// Key generation for the DEPLOYED key exchange, P-256.
+///
+/// This module was called `x25519` and computed P-256, which was merely
+/// confusing while that was the only curve in the tree. It is now actively
+/// dangerous, because [`crate::noise::dh::X25519`] exists and is a different
+/// thing, so the module says what it computes.
+///
+/// It delegates to the suite machinery rather than carrying its own copy of
+/// the calls. Prefer going through a suite's own key exchange; this exists for
+/// callers that are configuring a P-256 device and have no suite in hand yet.
+pub mod p256 {
+    use crate::noise::dh;
+    use crate::noise::publickey::PublicKey;
 
-    pub fn dh_generate() -> [u8; 32] {
-        let mut rng = RNG::new().unwrap();
-        let mut ecc = ECC::generate(32, &mut rng, None, None).unwrap();
-        let mut bytes = [0u8; 32];
-        ecc.export_private(&mut bytes).unwrap();
-        bytes
+    /// A fresh P-256 private key.
+    pub fn dh_generate() -> [u8; dh::PRIVATE_KEY_LEN] {
+        (dh::P256.generate)().expect("p-256 key generation")
     }
 
-    pub fn dh_make_pub(private: &[u8]) -> [u8; 65] {
-        let mut ecc_private = ECC::import_private_key_ex(private, &[], ECC::SECP256R1, None, None).unwrap();
-        let mut rng = RNG::new().unwrap();
-        ecc_private.make_pub(Some(&mut rng)).unwrap();
-        let mut public = [0u8; 65];
-        let size = ecc_private.export_x963(&mut public).unwrap();
-        assert_eq!(size, 65);
-        public
+    /// The P-256 public key for a private key.
+    pub fn dh_make_pub(private: &[u8]) -> PublicKey {
+        (dh::P256.public)(private).expect("p-256 public key derivation")
     }
 }

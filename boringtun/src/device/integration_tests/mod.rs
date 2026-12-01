@@ -6,7 +6,7 @@
 #[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use crate::device::{DeviceConfig, DeviceHandle};
-    use crate::x25519;
+    use crate::p256;
     use base64::encode as base64encode;
     use hex::encode;
     use ring::rand::{SecureRandom, SystemRandom};
@@ -86,7 +86,7 @@ mod tests {
         /// Create a new peer with a given endpoint and a list of allowed IPs
         fn new(endpoint: SocketAddr, allowed_ips: Vec<AllowedIp>) -> Peer {
             Peer {
-                key: x25519::dh_generate(),
+                key: p256::dh_generate(),
                 endpoint,
                 allowed_ips,
                 container_name: None,
@@ -130,7 +130,7 @@ mod tests {
                  return 200 '{}';\n\
                  }}\n\
                  }}",
-                encode(&x25519::dh_make_pub(&self.key))
+                encode(&p256::dh_make_pub(&self.key))
             )
         }
 
@@ -444,7 +444,7 @@ mod tests {
         /// Add a new known peer
         fn add_peer(&mut self, peer: Arc<Peer>) {
             self.wg_set_peer(
-                &x25519::dh_make_pub(&peer.key),
+                &p256::dh_make_pub(&peer.key),
                 &peer.endpoint,
                 &peer.allowed_ips,
             );
@@ -475,8 +475,8 @@ mod tests {
     /// Test if wireguard starts and creates a unix socket that we can use to set settings
     fn test_wireguard_set() {
         let port = next_port();
-        let private_key = x25519::dh_generate();
-        let own_public_key = x25519::dh_make_pub(&private_key);
+        let private_key = p256::dh_generate();
+        let own_public_key = p256::dh_make_pub(&private_key);
 
         let wg = WGHandle::init("192.0.2.0".parse().unwrap(), "::2".parse().unwrap());
         assert!(wg.wg_get().ends_with("errno=0\n\n"));
@@ -493,8 +493,8 @@ mod tests {
             )
         );
 
-        let peer_key = x25519::dh_generate();
-        let peer_pub_key = x25519::dh_make_pub(&peer_key);
+        let peer_key = p256::dh_generate();
+        let peer_pub_key = p256::dh_make_pub(&peer_key);
         let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 0, 0, 1)), 50001);
         let allowed_ips = [
             AllowedIp {
@@ -542,8 +542,8 @@ mod tests {
     #[ignore]
     fn test_wg_start_ipv4_non_connected() {
         let port = next_port();
-        let private_key = x25519::dh_generate();
-        let public_key = x25519::dh_make_pub(&private_key);
+        let private_key = p256::dh_generate();
+        let public_key = p256::dh_make_pub(&private_key);
         let addr_v4 = next_ip();
         let addr_v6 = next_ip_v6();
 
@@ -581,7 +581,7 @@ mod tests {
 
         let response = peer.get_request();
 
-        assert_eq!(response, encode(&x25519::dh_make_pub(&peer.key)));
+        assert_eq!(response, encode(&p256::dh_make_pub(&peer.key)));
     }
 
     /// Test if wireguard can handle simple ipv4 connections
@@ -589,8 +589,8 @@ mod tests {
     #[ignore]
     fn test_wg_start_ipv4() {
         let port = next_port();
-        let private_key = x25519::dh_generate();
-        let public_key = x25519::dh_make_pub(&private_key);
+        let private_key = p256::dh_generate();
+        let public_key = p256::dh_make_pub(&private_key);
         let addr_v4 = next_ip();
         let addr_v6 = next_ip_v6();
 
@@ -617,7 +617,7 @@ mod tests {
 
         let response = peer.get_request();
 
-        assert_eq!(response, encode(&x25519::dh_make_pub(&peer.key)));
+        assert_eq!(response, encode(&p256::dh_make_pub(&peer.key)));
     }
 
     #[test]
@@ -625,8 +625,8 @@ mod tests {
     /// Test if wireguard can handle simple ipv6 connections
     fn test_wg_start_ipv6() {
         let port = next_port();
-        let private_key = x25519::dh_generate();
-        let public_key = x25519::dh_make_pub(&private_key);
+        let private_key = p256::dh_generate();
+        let public_key = p256::dh_make_pub(&private_key);
         let addr_v4 = next_ip();
         let addr_v6 = next_ip_v6();
 
@@ -652,7 +652,7 @@ mod tests {
 
         let response = peer.get_request();
 
-        assert_eq!(response, encode(&x25519::dh_make_pub(&peer.key)));
+        assert_eq!(response, encode(&p256::dh_make_pub(&peer.key)));
     }
 
     /// Test if wireguard can handle connection with an ipv6 endpoint
@@ -661,8 +661,8 @@ mod tests {
     #[cfg(target_os = "linux")] // Can't make docker work with ipv6 on macOS ATM
     fn test_wg_start_ipv6_endpoint() {
         let port = next_port();
-        let private_key = x25519::dh_generate();
-        let public_key = x25519::dh_make_pub(&private_key);
+        let private_key = p256::dh_generate();
+        let public_key = p256::dh_make_pub(&private_key);
         let addr_v4 = next_ip();
         let addr_v6 = next_ip_v6();
 
@@ -691,7 +691,7 @@ mod tests {
 
         let response = peer.get_request();
 
-        assert_eq!(response, encode(&x25519::dh_make_pub(&peer.key)));
+        assert_eq!(response, encode(&p256::dh_make_pub(&peer.key)));
     }
 
     /// Test if wireguard can handle connection with an ipv6 endpoint
@@ -700,8 +700,8 @@ mod tests {
     #[cfg(target_os = "linux")] // Can't make docker work with ipv6 on macOS ATM
     fn test_wg_start_ipv6_endpoint_not_connected() {
         let port = next_port();
-        let private_key = x25519::dh_generate();
-        let public_key = x25519::dh_make_pub(&private_key);
+        let private_key = p256::dh_generate();
+        let public_key = p256::dh_make_pub(&private_key);
         let addr_v4 = next_ip();
         let addr_v6 = next_ip_v6();
 
@@ -741,7 +741,7 @@ mod tests {
 
         let response = peer.get_request();
 
-        assert_eq!(response, encode(&x25519::dh_make_pub(&peer.key)));
+        assert_eq!(response, encode(&p256::dh_make_pub(&peer.key)));
     }
 
     /// Test many concurrent connections
@@ -749,8 +749,8 @@ mod tests {
     #[ignore]
     fn test_wg_concurrent() {
         let port = next_port();
-        let private_key = x25519::dh_generate();
-        let public_key = x25519::dh_make_pub(&private_key);
+        let private_key = p256::dh_generate();
+        let public_key = p256::dh_make_pub(&private_key);
         let addr_v4 = next_ip();
         let addr_v6 = next_ip_v6();
 
@@ -781,7 +781,7 @@ mod tests {
         let mut threads = vec![];
 
         for p in wg.peers {
-            let pub_key = x25519::dh_make_pub(&p.key);
+            let pub_key = p256::dh_make_pub(&p.key);
             threads.push(thread::spawn(move || {
                 for _ in 0..100 {
                     let response = p.get_request();
@@ -800,8 +800,8 @@ mod tests {
     #[ignore]
     fn test_wg_concurrent_v6() {
         let port = next_port();
-        let private_key = x25519::dh_generate();
-        let public_key = x25519::dh_make_pub(&private_key);
+        let private_key = p256::dh_generate();
+        let public_key = p256::dh_make_pub(&private_key);
         let addr_v4 = next_ip();
         let addr_v6 = next_ip_v6();
 
@@ -832,7 +832,7 @@ mod tests {
         let mut threads = vec![];
 
         for p in wg.peers {
-            let pub_key = x25519::dh_make_pub(&p.key);
+            let pub_key = p256::dh_make_pub(&p.key);
             threads.push(thread::spawn(move || {
                 for _ in 0..100 {
                     let response = p.get_request();

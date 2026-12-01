@@ -22,17 +22,18 @@ use std::sync::LazyLock;
 
 use digest::{FixedOutput, KeyInit};
 use wolfssl_wolfcrypt::aes::GCM;
-#[cfg(test)]
+#[cfg(any(test, feature = "stock-interop"))]
 use wolfssl_wolfcrypt::blake2::BLAKE2sHmac;
-#[cfg(test)]
+#[cfg(any(test, feature = "stock-interop"))]
 use wolfssl_wolfcrypt::blake2_digest::Blake2s256;
-#[cfg(test)]
+#[cfg(any(test, feature = "stock-interop"))]
 use wolfssl_wolfcrypt::blake2_mac::Blake2sMac128;
-#[cfg(test)]
+#[cfg(any(test, feature = "stock-interop"))]
 use wolfssl_wolfcrypt::chacha20_poly1305::ChaCha20Poly1305;
 use wolfssl_wolfcrypt::hmac_mac::{HmacSha256, HmacSha384};
 use wolfssl_wolfcrypt::sha::{SHA256, SHA384};
 
+use crate::noise::dh::{self, Dh};
 use crate::noise::errors::WireGuardError;
 
 /// The identifier mixed into the opening transcript after the handshake name.
@@ -184,7 +185,7 @@ fn mac_with<M: KeyInit + digest::Update + FixedOutput>(key: &[u8], parts: &[&[u8
 /// not expose HMAC-BLAKE2s as a `digest` MAC, only as its own `BLAKE2sHmac`
 /// type. Note that wolfCrypt's Final takes the key a SECOND time, which is the
 /// C API's shape and not a mistake here.
-#[cfg(test)]
+#[cfg(any(test, feature = "stock-interop"))]
 fn blake2s_hmac(key: &[u8], parts: &[&[u8]]) -> Digest {
     let mut h = BLAKE2sHmac::new(key).expect("hmac-blake2s accepts a key of any length");
     for part in parts {
@@ -256,7 +257,7 @@ fn aes_gcm_open(
 /// Its nonce is 12 bytes where AES-GCM's is 16, and there is no 16 byte variant
 /// to fall back on, which is what makes `aead_nonce_len` load bearing rather
 /// than a field every suite happens to agree on.
-#[cfg(test)]
+#[cfg(any(test, feature = "stock-interop"))]
 fn chacha20_poly1305_seal(
     nonce_len: usize,
     dst: &mut [u8],
@@ -273,7 +274,7 @@ fn chacha20_poly1305_seal(
 }
 
 /// Authenticates and decrypts ChaCha20-Poly1305, where `data` carries the tag.
-#[cfg(test)]
+#[cfg(any(test, feature = "stock-interop"))]
 fn chacha20_poly1305_open(
     nonce_len: usize,
     dst: &mut [u8],
@@ -327,7 +328,15 @@ pub struct Suite {
     /// and taking this from the hash is what makes an implementation frame a
     /// 180 byte initiation where stock frames 148.
     pub mac_len: usize,
-    /// Wire length of a public key.
+    /// This suite's key exchange.
+    ///
+    /// The last primitive family to get a slot here. It was three hardcoded
+    /// P-256 calls, one of them in a module named `x25519` that computed
+    /// P-256. The key exchange is still identity, a device having one static
+    /// key pair, but the CURVE is now the suite's rather than the build's.
+    dh: &'static Dh,
+
+    /// Wire length of a public key, which is the key exchange's.
     pub public_key_len: usize,
     /// Bytes the AEAD adds to a plaintext.
     pub aead_overhead: usize,
@@ -378,7 +387,9 @@ pub struct Spec {
     /// Width of the mac1 and mac2 fields. Stated rather than taken from the
     /// hash, because for stock WireGuard the two differ.
     pub mac_len: usize,
-    pub public_key_len: usize,
+    /// The key exchange. Its public key length is the suite's, so there is no
+    /// separate field that could disagree with it.
+    pub dh: &'static Dh,
     pub aead_overhead: usize,
     pub aead_nonce_len: usize,
     pub aead_key_len: usize,
@@ -412,7 +423,8 @@ impl Suite {
             mac: spec.mac,
             hash_len: initial_chain_key.len(),
             mac_len: spec.mac_len,
-            public_key_len: spec.public_key_len,
+            dh: spec.dh,
+            public_key_len: spec.dh.public_key_len,
             aead_overhead: spec.aead_overhead,
             aead_nonce_len: spec.aead_nonce_len,
             aead_key_len: spec.aead_key_len,
@@ -427,6 +439,11 @@ impl Suite {
     /// suite in configuration.
     pub fn name(&self) -> &'static [u8] {
         self.name
+    }
+
+    /// This suite's key exchange.
+    pub fn dh(&self) -> &'static Dh {
+        self.dh
     }
 
     /// `H(a || b)`. Pass an empty `b` for a single-input hash.
@@ -555,7 +572,7 @@ pub static LEGACY: LazyLock<Suite> = LazyLock::new(|| {
          * what every deployed wolfGuard does. */
         mac: mac_with::<HmacSha256>,
         mac_len: 32,
-        public_key_len: 65,
+        dh: &dh::P256,
         aead_overhead: 16,
         aead_nonce_len: 16,
         aead_key_len: 32,
@@ -574,7 +591,7 @@ pub static SHA384: LazyLock<Suite> = LazyLock::new(|| {
         hmac: mac_with::<HmacSha384>,
         mac: mac_with::<HmacSha384>,
         mac_len: 48,
-        public_key_len: 65,
+        dh: &dh::P256,
         aead_overhead: 16,
         aead_nonce_len: 16,
         aead_key_len: 32,
@@ -598,7 +615,7 @@ pub static CHACHA20: LazyLock<Suite> = LazyLock::new(|| {
         hmac: mac_with::<HmacSha384>,
         mac: mac_with::<HmacSha384>,
         mac_len: 48,
-        public_key_len: 65,
+        dh: &dh::P256,
         aead_overhead: ChaCha20Poly1305::AUTH_TAG_SIZE,
         aead_nonce_len: ChaCha20Poly1305::IV_SIZE,
         aead_key_len: ChaCha20Poly1305::KEYSIZE,
@@ -621,8 +638,8 @@ pub static CHACHA20: LazyLock<Suite> = LazyLock::new(|| {
 /// geometry against two implementations that are not ours, and it pins the one
 /// change this bead has already made: that the MAC width comes from the suite
 /// rather than from the hash.
-#[cfg(test)]
-pub static STOCK_GEOMETRY: LazyLock<Suite> = LazyLock::new(|| {
+#[cfg(any(test, feature = "stock-interop"))]
+pub static STOCK: LazyLock<Suite> = LazyLock::new(|| {
     Suite::new(Spec {
         name: STOCK_NAME,
         identifier: STOCK_IDENTIFIER,
@@ -633,7 +650,7 @@ pub static STOCK_GEOMETRY: LazyLock<Suite> = LazyLock::new(|| {
         hmac: blake2s_hmac,
         mac: mac_with::<Blake2sMac128>,
         mac_len: 16,
-        public_key_len: 32,
+        dh: &dh::X25519,
         aead_overhead: ChaCha20Poly1305::AUTH_TAG_SIZE,
         aead_nonce_len: ChaCha20Poly1305::IV_SIZE,
         aead_key_len: ChaCha20Poly1305::KEYSIZE,
@@ -647,8 +664,22 @@ pub static STOCK_GEOMETRY: LazyLock<Suite> = LazyLock::new(|| {
 /// A build that does not list a suite cannot speak it, which is the property
 /// that lets a FIPS build ship without non-approved algorithms rather than
 /// merely declining to use them.
+#[cfg(not(any(test, feature = "stock-interop")))]
 pub fn all() -> [&'static Suite; 2] {
     [&LEGACY, &SHA384]
+}
+
+/// The served set with stock WireGuard's suite in it.
+///
+/// Behind a feature for the reason the module header gives: a build that does
+/// not list a suite cannot speak it, and that is what lets a FIPS build ship
+/// without non-approved algorithms rather than merely declining to use them.
+/// None of X25519, BLAKE2s or ChaCha20-Poly1305 is approved, so they belong in
+/// a separate artifact. This mirrors the Go tree's `stockinterop` build tag,
+/// chosen by Mark on 2026-11-30: two builds, not one that contains everything.
+#[cfg(any(test, feature = "stock-interop"))]
+pub fn all() -> [&'static Suite; 3] {
+    [&LEGACY, &SHA384, &STOCK]
 }
 
 /// Resolves a handshake name to a suite.
@@ -985,7 +1016,7 @@ mod tests {
     /// this bead.
     #[test]
     fn stock_geometry_matches_stock_wireguard() {
-        let s = &*STOCK_GEOMETRY;
+        let s = &*STOCK;
         assert_eq!(s.initiation_len(), 148, "stock frames a 148 byte initiation");
         assert_eq!(s.response_len(), 92, "stock frames a 92 byte response");
 
@@ -1014,7 +1045,7 @@ mod tests {
     /// the specific wrong thing a reasonable implementation would do.
     #[test]
     fn stock_separates_the_kdf_hmac_from_the_field_mac() {
-        let s = &*STOCK_GEOMETRY;
+        let s = &*STOCK;
         let key = [7u8; 32];
         let msg = b"the message both roles are computed over";
 
@@ -1037,7 +1068,7 @@ mod tests {
     /// which is the least legible failure available.
     #[test]
     fn the_identifier_is_per_suite() {
-        let stock = &*STOCK_GEOMETRY;
+        let stock = &*STOCK;
 
         /* The same primitives under this deployment's identifier instead. */
         let wolf = Suite::new(Spec {
@@ -1047,7 +1078,7 @@ mod tests {
             hmac: blake2s_hmac,
             mac: mac_with::<Blake2sMac128>,
             mac_len: 16,
-            public_key_len: 32,
+            dh: &dh::X25519,
             aead_overhead: ChaCha20Poly1305::AUTH_TAG_SIZE,
             aead_nonce_len: ChaCha20Poly1305::IV_SIZE,
             aead_key_len: ChaCha20Poly1305::KEYSIZE,

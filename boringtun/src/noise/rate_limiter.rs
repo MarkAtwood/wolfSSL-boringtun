@@ -198,7 +198,11 @@ impl RateLimiter {
              * other while mac1 straddles the mac1/mac2 boundary. */
             let keys = self.keys_for(suite).map_err(TunnResult::Err)?;
             let (msg, macs) = src.split_at(suite.mac1_offset(src.len()));
-            let (mac1, mac2) = macs.split_at(suite.hash_len);
+            /* Split at the MAC width, not the hash width. Those are equal in
+             * every suite shipped so far and differ in stock WireGuard, where
+             * the hash is 32 and each MAC field is 16: splitting at the hash
+             * made mac1 span both fields and nothing verified. */
+            let (mac1, mac2) = macs.split_at(suite.mac_len);
 
             let computed_mac1 = suite.mac(&keys.mac1_key, msg);
             verify_slices_are_equal(&computed_mac1, mac1)

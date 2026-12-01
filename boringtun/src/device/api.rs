@@ -14,6 +14,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::Ordering;
 use crate::noise::handshake;
+use crate::noise::publickey::PublicKey;
 
 const SOCK_DIR: &str = "/var/run/wireguard/";
 
@@ -233,7 +234,12 @@ fn api_set(reader: &mut BufReader<&UnixStream>, d: &mut LockReadGuard<Device>) -
                     match key {
                         "private_key" => match val.parse::<PrivateKeyBytes>() {
                             Ok(key_bytes) => {
-                                device.set_key(key_bytes.0)
+                                /* A key the device's own suite cannot use is a
+                                 * configuration error, reported rather than
+                                 * asserted. */
+                                if device.set_key(key_bytes.0).is_err() {
+                                    return EINVAL;
+                                }
                             }
                             Err(_) => return EINVAL,
                         },
@@ -287,7 +293,7 @@ fn api_set(reader: &mut BufReader<&UnixStream>, d: &mut LockReadGuard<Device>) -
 fn api_set_peer(
     reader: &mut BufReader<&UnixStream>,
     d: &mut Device,
-    pub_key: [u8; handshake::PUBLIC_KEY_LEN],
+    pub_key: PublicKey,
 ) -> i32 {
     let mut cmd = String::new();
 
@@ -304,7 +310,7 @@ fn api_set_peer(
     while reader.read_line(&mut cmd).is_ok() {
         cmd.pop(); // remove newline if any
         if cmd.is_empty() {
-            d.update_peer(
+            if d.update_peer(
                 public_key,
                 remove,
                 replace_ips,
@@ -313,7 +319,11 @@ fn api_set_peer(
                 keepalive,
                 preshared_key,
                 suite,
-            );
+            )
+            .is_err()
+            {
+                return EINVAL;
+            }
             allowed_ips.clear(); //clear the vector content after update
             return 0; // Done
         }
@@ -359,7 +369,7 @@ fn api_set_peer(
                 },
                 "public_key" => {
                     // Indicates a new peer section. Commit changes for current peer, and continue to next peer
-                    d.update_peer(
+                    if d.update_peer(
                         public_key,
                         remove,
                         replace_ips,
@@ -368,10 +378,14 @@ fn api_set_peer(
                         keepalive,
                         preshared_key,
                         suite,
-                    );
+                    )
+                    .is_err()
+                    {
+                        return EINVAL;
+                    }
                     allowed_ips.clear(); //clear the vector content after update
                     match val.parse::<PublicKeyBytes>() {
-                        Ok(key_bytes) => public_key = key_bytes.0.into(),
+                        Ok(key_bytes) => public_key = key_bytes.0,
                         Err(_) => return EINVAL,
                     }
                 }

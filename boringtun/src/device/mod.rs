@@ -38,8 +38,9 @@ use std::thread::JoinHandle;
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::{self, parse_handshake_anon};
 use crate::noise::rate_limiter::RateLimiter;
+use crate::noise::publickey::PublicKey;
 use crate::noise::{Packet, Tunn, TunnResult, HANDSHAKE_RESP};
-use crate::x25519;
+use crate::p256;
 use allowed_ips::AllowedIps;
 use parking_lot::Mutex;
 use peer::{AllowedIP, Peer};
@@ -145,7 +146,18 @@ impl Default for DeviceConfig {
 }
 
 pub struct Device {
-    key_pair: Option<([u8; handshake::PRIVATE_KEY_LEN], [u8; handshake::PUBLIC_KEY_LEN])>,
+    key_pair: Option<([u8; handshake::PRIVATE_KEY_LEN], PublicKey)>,
+    /// The suite this device's own static identity is on.
+    ///
+    /// The key exchange is identity: a device has one static key pair and
+    /// every suite it serves is on that key's curve. So the curve has to be
+    /// known before the key is derived, and it cannot be a constant, or the
+    /// same binary could not be both an X25519 device and a P-256 one.
+    ///
+    /// Defaults to the deployed suite, which is what every device in the field
+    /// is. Nothing sets it yet; the UAPI key for it belongs with the stock
+    /// suite that needs it.
+    local_suite: &'static crate::noise::Suite,
     queue: Arc<EventPoll<Handler>>,
 
     listen_port: u16,
@@ -158,7 +170,7 @@ pub struct Device {
     yield_notice: Option<EventRef>,
     exit_notice: Option<EventRef>,
 
-    peers: HashMap<[u8; handshake::PUBLIC_KEY_LEN], Arc<Mutex<Peer>>>,
+    peers: HashMap<PublicKey, Arc<Mutex<Peer>>>,
     peers_by_ip: AllowedIps<Arc<Mutex<Peer>>>,
     peers_by_idx: HashMap<u32, Arc<Mutex<Peer>>>,
     next_index: IndexLfsr,
@@ -313,7 +325,7 @@ impl Device {
         self.next_index.next()
     }
 
-    fn remove_peer(&mut self, pub_key: &[u8]) {
+    fn remove_peer(&mut self, pub_key: &PublicKey) {
         if let Some(peer) = self.peers.remove(pub_key) {
             // Found a peer to remove, now purge all references to it:
             {
@@ -331,7 +343,7 @@ impl Device {
     #[allow(clippy::too_many_arguments)]
     fn update_peer(
         &mut self,
-        pub_key: [u8; handshake::PUBLIC_KEY_LEN],
+        pub_key: PublicKey,
         remove: bool,
         _replace_ips: bool,
         endpoint: Option<SocketAddr>,
@@ -339,10 +351,11 @@ impl Device {
         keepalive: Option<u16>,
         preshared_key: Option<[u8; handshake::SHARED_SECRET_KEY_LEN]>,
         suite: &'static crate::noise::Suite,
-    ) {
+    ) -> Result<(), WireGuardError> {
         if remove {
             // Completely remove a peer
-            return self.remove_peer(&pub_key);
+            self.remove_peer(&pub_key);
+            return Ok(());
         }
 
         // Update an existing peer
@@ -365,7 +378,7 @@ impl Device {
             keepalive,
             next_index,
             None,
-        );
+        )?;
 
         let peer = Peer::new(tunn, next_index, endpoint, allowed_ips, preshared_key);
 
@@ -379,6 +392,7 @@ impl Device {
         }
 
         tracing::info!("Peer added");
+        Ok(())
     }
 
     pub fn new(name: &str, config: DeviceConfig) -> Result<Device, Error> {
@@ -401,6 +415,7 @@ impl Device {
             yield_notice: Default::default(),
             fwmark: Default::default(),
             key_pair: Default::default(),
+            local_suite: &crate::noise::suite::LEGACY,
             listen_port: Default::default(),
             next_index: Default::default(),
             peers: Default::default(),
@@ -482,13 +497,18 @@ impl Device {
         Ok(())
     }
 
-    fn set_key(&mut self, private_key: [u8; handshake::PRIVATE_KEY_LEN]) {
-        let public_key = x25519::dh_make_pub(&private_key);
+    fn set_key(
+        &mut self,
+        private_key: [u8; handshake::PRIVATE_KEY_LEN],
+    ) -> Result<(), WireGuardError> {
+        /* Under the device's own suite's key exchange, not a hardcoded curve.
+         * This called a function named x25519 that computed P-256. */
+        let public_key = (self.local_suite.dh().public)(&private_key)?;
         let key_pair = Some((private_key, public_key));
 
         // If the public keys are the same, then the private keys are the same.
         if Some(&public_key) == self.key_pair.as_ref().map(|p| &p.1) {
-            return;
+            return Ok(());
         }
 
         let rate_limiter = Arc::new(RateLimiter::new(&public_key, HANDSHAKE_RATE_LIMIT));
@@ -498,11 +518,12 @@ impl Device {
                 private_key,
                 public_key,
                 Some(Arc::clone(&rate_limiter)),
-            )
+            )?
         }
 
         self.key_pair = key_pair;
         self.rate_limiter = Some(rate_limiter);
+        Ok(())
     }
 
     #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]

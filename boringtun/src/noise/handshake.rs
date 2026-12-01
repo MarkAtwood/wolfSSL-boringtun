@@ -3,18 +3,17 @@
 
 use super::{HandshakeInit, HandshakeResponse, PacketCookieReply};
 use crate::noise::errors::WireGuardError;
+use crate::noise::publickey::{PublicKey, MAX_PUBLIC_KEY_LEN};
 use crate::noise::session::Session;
 use crate::noise::suite::{self, Digest, Suite};
 #[cfg(not(feature = "mock-instant"))]
 use crate::sleepyinstant::Instant;
 use digest::{FixedOutput, KeyInit};
-use crate::x25519;
+use crate::p256;
 use std::convert::TryInto;
 use std::time::{Duration, SystemTime};
 use wolfssl_wolfcrypt::aes::GCM;
-use wolfssl_wolfcrypt::ecc::ECC;
 use wolfssl_wolfcrypt::hmac_mac::HmacSha256;
-use wolfssl_wolfcrypt::random::RNG;
 
 #[cfg(feature = "mock-instant")]
 use mock_instant::Instant;
@@ -37,23 +36,7 @@ fn aead_key<'k>(suite: &Suite, derived: &'k [u8]) -> &'k [u8] {
     &derived[..suite.aead_key_len]
 }
 
-/// Copies a wire public key into a key-sized array.
-///
-/// The parsed message hands over a slice, because its length is the suite's.
-/// Key material is still held in fixed arrays: a device has one static key
-/// pair, so every suite it can serve is on that key's curve and the public key
-/// length does not vary across them. See the key-exchange-is-identity boundary
-/// in DESIGN-2026-runtime-multisuite.md.
-fn copy_public_key(src: &[u8]) -> [u8; PUBLIC_KEY_LEN] {
-    let mut out = [0u8; PUBLIC_KEY_LEN];
-    assert_eq!(
-        src.len(),
-        PUBLIC_KEY_LEN,
-        "a suite on another curve would need a different static identity"
-    );
-    out.copy_from_slice(src);
-    out
-}
+
 
 #[inline]
 /// 32-byte MAC using HMAC-SHA256 with two data inputs chained.
@@ -152,11 +135,11 @@ impl Tai64N {
 /// Parameters used by the noise protocol
 struct NoiseParams {
     /// Our static public key
-    static_public: [u8; PUBLIC_KEY_LEN],
+    static_public: PublicKey,
     /// Our static private key
     static_private: [u8; PRIVATE_KEY_LEN],
     /// Static public key of the other party
-    peer_static_public: [u8; PUBLIC_KEY_LEN],
+    peer_static_public: PublicKey,
     /// A shared key = DH(static_private, peer_static_public)
     static_shared: [u8; SHARED_SECRET_KEY_LEN],
     /// A pre-computation of HASH("mac1----", peer_static_public) for this peer,
@@ -209,7 +192,7 @@ enum HandshakeState {
     InitReceived {
         hash: Digest,
         chaining_key: Digest,
-        peer_ephemeral_public: [u8; PUBLIC_KEY_LEN],
+        peer_ephemeral_public: PublicKey,
         peer_index: u32,
     },
     /// Handshake was established too long ago (implies no handshake is in progress)
@@ -245,7 +228,7 @@ struct Cookies {
 #[derive(Debug)]
 pub struct HalfHandshake {
     pub peer_index: u32,
-    pub peer_static_public: [u8; PUBLIC_KEY_LEN],
+    pub peer_static_public: PublicKey,
 }
 
 /// Reads a peer's static public key out of an initiation without knowing which
@@ -267,7 +250,7 @@ pub fn parse_handshake_anon(
     let mut hash = suite.initial_hash;
     hash = suite.hash(&hash, static_public);
     // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
-    let peer_ephemeral_public = copy_public_key(packet.unencrypted_ephemeral);
+    let peer_ephemeral_public = PublicKey::from_slice(packet.unencrypted_ephemeral)?;
     // initiator.hash = HASH(initiator.hash || msg.unencrypted_ephemeral)
     hash = suite.hash(&hash, &peer_ephemeral_public);
     // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
@@ -277,26 +260,24 @@ pub fn parse_handshake_anon(
         &[0x01],
     );
     // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
-    let ephemeral_shared = diffie_hellman(static_private, &peer_ephemeral_public);
+    let ephemeral_shared = (suite.dh().shared)(static_private, &peer_ephemeral_public)?;
     let temp = suite.hmac(&chaining_key, &ephemeral_shared);
     // initiator.chaining_key = HMAC(temp, 0x1)
     chaining_key = suite.hmac(&temp, &[0x01]);
     // key = HMAC(temp, initiator.chaining_key || 0x2)
     let key = suite.hmac2(&temp, &chaining_key, &[0x02]);
 
-    let mut peer_static_public = [0u8; PUBLIC_KEY_LEN];
+    /* Sized by the maximum and used to the suite's length, which is the rule
+     * everywhere key material is held: sizeof is capacity, and a length handed
+     * to a cryptographic call comes from the suite. */
+    let mut buf = [0u8; MAX_PUBLIC_KEY_LEN];
+    let plain = &mut buf[..suite.public_key_len];
     // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
-    suite.open(
-        &mut peer_static_public,
-        aead_key(suite, &key),
-        0,
-        packet.encrypted_static,
-        &hash,
-    )?;
+    suite.open(plain, aead_key(suite, &key), 0, packet.encrypted_static, &hash)?;
 
     Ok(HalfHandshake {
         peer_index,
-        peer_static_public,
+        peer_static_public: PublicKey::from_slice(plain)?,
     })
 }
 
@@ -305,38 +286,47 @@ impl NoiseParams {
     fn new(
         suite: &Suite,
         static_private: [u8; PRIVATE_KEY_LEN],
-        static_public: [u8; PUBLIC_KEY_LEN],
-        peer_static_public: [u8; PUBLIC_KEY_LEN],
+        static_public: PublicKey,
+        peer_static_public: PublicKey,
         preshared_key: Option<[u8; SHARED_SECRET_KEY_LEN]>,
-    ) -> NoiseParams {
-        let static_shared = diffie_hellman(&static_private, &peer_static_public);
+    ) -> Result<NoiseParams, WireGuardError> {
+        let static_shared = (suite.dh().shared)(&static_private, &peer_static_public)?;
 
         let initial_sending_mac_key = suite.hash(LABEL_MAC1, &peer_static_public);
 
-        NoiseParams {
+        Ok(NoiseParams {
             static_public,
             static_private,
             peer_static_public,
             static_shared,
             sending_mac1_key: initial_sending_mac_key,
             preshared_key,
-        }
+        })
     }
 
     /// Set a new private key
+    ///
+    /// Takes the suite because the key exchange is the suite's, and returns a
+    /// Result because a mismatched pair is now reported rather than asserted.
+    /// The assert this replaced would have fired on any device whose local
+    /// suite named a curve other than the one hardcoded here.
     fn set_static_private(
         &mut self,
+        suite: &Suite,
         static_private: [u8; PRIVATE_KEY_LEN],
-        static_public: [u8; PUBLIC_KEY_LEN],
-    ) {
+        static_public: PublicKey,
+    ) -> Result<(), WireGuardError> {
         // Check that the public key indeed matches the private key
-        let check_key = x25519::dh_make_pub(&static_private);
-        assert_eq!(check_key, static_public);
+        let check_key = (suite.dh().public)(&static_private)?;
+        if check_key != static_public {
+            return Err(WireGuardError::WrongKey);
+        }
 
         self.static_private = static_private;
         self.static_public = static_public;
 
-        self.static_shared = diffie_hellman(&self.static_private, &self.peer_static_public);
+        self.static_shared = (suite.dh().shared)(&self.static_private, &self.peer_static_public)?;
+        Ok(())
     }
 }
 
@@ -344,11 +334,11 @@ impl Handshake {
     pub(crate) fn new(
         suite: &'static Suite,
         static_private: [u8; PRIVATE_KEY_LEN],
-        static_public: [u8; PUBLIC_KEY_LEN],
-        peer_static_public: [u8; PUBLIC_KEY_LEN],
+        static_public: PublicKey,
+        peer_static_public: PublicKey,
         global_idx: u32,
         preshared_key: Option<[u8; 32]>,
-    ) -> Handshake {
+    ) -> Result<Handshake, WireGuardError> {
         let params = NoiseParams::new(
             suite,
             static_private,
@@ -357,8 +347,8 @@ impl Handshake {
             preshared_key,
         );
 
-        Handshake {
-            params,
+        Ok(Handshake {
+            params: params?,
             suite,
             next_index: global_idx,
             previous: HandshakeState::None,
@@ -367,7 +357,7 @@ impl Handshake {
             stamper: TimeStamper::new(),
             cookies: Default::default(),
             last_rtt: None,
-        }
+        })
     }
 
     /// The suite this handshake runs under.
@@ -414,9 +404,9 @@ impl Handshake {
     pub(crate) fn set_static_private(
         &mut self,
         private_key: [u8; PRIVATE_KEY_LEN],
-        public_key: [u8; PUBLIC_KEY_LEN],
-    ) {
-        self.params.set_static_private(private_key, public_key)
+        public_key: PublicKey,
+    ) -> Result<(), WireGuardError> {
+        self.params.set_static_private(self.suite, private_key, public_key)
     }
 
     pub(super) fn receive_handshake_initialization<'a>(
@@ -432,7 +422,7 @@ impl Handshake {
         // msg.sender_index = little_endian(initiator.sender_index)
         let peer_index = packet.sender_idx;
         // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
-        let peer_ephemeral_public = copy_public_key(packet.unencrypted_ephemeral);
+        let peer_ephemeral_public = PublicKey::from_slice(packet.unencrypted_ephemeral)?;
         // initiator.hash = HASH(initiator.hash || msg.unencrypted_ephemeral)
         hash = self.suite.hash(&hash, &peer_ephemeral_public);
         // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
@@ -442,17 +432,22 @@ impl Handshake {
             &[0x01],
         );
         // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
-        let ephemeral_shared = diffie_hellman(&self.params.static_private, &peer_ephemeral_public);
+        let ephemeral_shared = (self.suite.dh().shared)(&self.params.static_private, &peer_ephemeral_public)?;
         let temp = self.suite.hmac(&chaining_key, &ephemeral_shared);
         // initiator.chaining_key = HMAC(temp, 0x1)
         chaining_key = self.suite.hmac(&temp, &[0x01]);
         // key = HMAC(temp, initiator.chaining_key || 0x2)
         let key = self.suite.hmac2(&temp, &chaining_key, &[0x02]);
 
-        let mut peer_static_public_decrypted = [0u8; PUBLIC_KEY_LEN];
+        /* Sized by the maximum and used to the SUITE's length. Left at the
+         * full 65, a 32 byte suite decrypted into the head of the buffer and
+         * then compared a 32 byte key against 65 bytes, 33 of them zero, so
+         * every handshake failed with WrongKey. */
+        let mut decrypted = [0u8; MAX_PUBLIC_KEY_LEN];
+        let peer_static_public_decrypted = &mut decrypted[..self.suite.public_key_len];
         // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
         self.suite.open(
-            &mut peer_static_public_decrypted,
+            peer_static_public_decrypted,
             aead_key(self.suite, &key),
             0,
             packet.encrypted_static,
@@ -461,7 +456,7 @@ impl Handshake {
 
         ring::constant_time::verify_slices_are_equal(
             &self.params.peer_static_public,
-            &peer_static_public_decrypted,
+            peer_static_public_decrypted,
         )
         .map_err(|_| WireGuardError::WrongKey)?;
 
@@ -514,7 +509,7 @@ impl Handshake {
         let peer_index = packet.sender_idx;
         let local_index = state.local_index;
 
-        let unencrypted_ephemeral = copy_public_key(packet.unencrypted_ephemeral);
+        let unencrypted_ephemeral = PublicKey::from_slice(packet.unencrypted_ephemeral)?;
         // msg.unencrypted_ephemeral = DH_PUBKEY(responder.ephemeral_private)
         // responder.hash = HASH(responder.hash || msg.unencrypted_ephemeral)
         let mut hash = self.suite.hash(&state.hash, &unencrypted_ephemeral);
@@ -523,14 +518,14 @@ impl Handshake {
         // responder.chaining_key = HMAC(temp, 0x1)
         let mut chaining_key = self.suite.hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.ephemeral_public))
-        let ephemeral_shared = diffie_hellman(&state.ephemeral_private, &unencrypted_ephemeral);
+        let ephemeral_shared = (self.suite.dh().shared)(&state.ephemeral_private, &unencrypted_ephemeral)?;
         let temp = self.suite.hmac(&chaining_key, &ephemeral_shared);
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = self.suite.hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
         let temp = self.suite.hmac(
             &chaining_key,
-            &diffie_hellman(&self.params.static_private, &unencrypted_ephemeral)
+            &(self.suite.dh().shared)(&self.params.static_private, &unencrypted_ephemeral)?
         );
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = self.suite.hmac(&temp, &[0x01]);
@@ -675,21 +670,26 @@ impl Handshake {
         let mut hash = self.suite.initial_hash;
         hash = self.suite.hash(&hash, &self.params.peer_static_public);
         // initiator.ephemeral_private = DH_GENERATE()
-        let ephemeral_private = x25519::dh_generate();
+        /* The EPHEMERAL key comes from the suite's key exchange too. Two
+         * call sites here still generated a P-256 pair whatever the suite
+         * was, which a 32 byte suite caught as a copy_from_slice panic:
+         * source slice length 65 does not match destination 32. */
+        let ephemeral_private = (self.suite.dh().generate)()?;
         // msg.message_type = 1
         // msg.reserved_zero = { 0, 0, 0 }
         message_type.copy_from_slice(&super::HANDSHAKE_INIT.to_le_bytes());
         // msg.sender_index = little_endian(initiator.sender_index)
         sender_index.copy_from_slice(&local_index.to_le_bytes());
         // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
-        unencrypted_ephemeral.copy_from_slice(&x25519::dh_make_pub(&ephemeral_private));
+        unencrypted_ephemeral
+            .copy_from_slice(&(self.suite.dh().public)(&ephemeral_private)?);
         // initiator.hash = HASH(initiator.hash || msg.unencrypted_ephemeral)
         hash = self.suite.hash(&hash, unencrypted_ephemeral);
         // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
         // initiator.chaining_key = HMAC(temp, 0x1)
         chaining_key = self.suite.hmac(&self.suite.hmac(&chaining_key, unencrypted_ephemeral), &[0x01]);
         // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
-        let ephemeral_shared = diffie_hellman(&ephemeral_private, &self.params.peer_static_public);
+        let ephemeral_shared = (self.suite.dh().shared)(&ephemeral_private, &self.params.peer_static_public)?;
         let temp = self.suite.hmac(&chaining_key, &ephemeral_shared);
         // initiator.chaining_key = HMAC(temp, 0x1)
         chaining_key = self.suite.hmac(&temp, &[0x01]);
@@ -780,7 +780,11 @@ impl Handshake {
         let (encrypted_nothing, _) = rest.split_at_mut(tag);
 
         // responder.ephemeral_private = DH_GENERATE()
-        let ephemeral_private = x25519::dh_generate();
+        /* The EPHEMERAL key comes from the suite's key exchange too. Two
+         * call sites here still generated a P-256 pair whatever the suite
+         * was, which a 32 byte suite caught as a copy_from_slice panic:
+         * source slice length 65 does not match destination 32. */
+        let ephemeral_private = (self.suite.dh().generate)()?;
         let local_index = self.inc_index();
         // msg.message_type = 2
         // msg.reserved_zero = { 0, 0, 0 }
@@ -790,7 +794,8 @@ impl Handshake {
         // msg.receiver_index = little_endian(initiator.sender_index)
         receiver_index.copy_from_slice(&peer_index.to_le_bytes());
         // msg.unencrypted_ephemeral = DH_PUBKEY(initiator.ephemeral_private)
-        unencrypted_ephemeral.copy_from_slice(&x25519::dh_make_pub(&ephemeral_private));
+        unencrypted_ephemeral
+            .copy_from_slice(&(self.suite.dh().public)(&ephemeral_private)?);
         // responder.hash = HASH(responder.hash || msg.unencrypted_ephemeral)
         hash = self.suite.hash(&hash, unencrypted_ephemeral);
         // temp = HMAC(responder.chaining_key, msg.unencrypted_ephemeral)
@@ -798,14 +803,14 @@ impl Handshake {
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = self.suite.hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.ephemeral_public))
-        let ephemeral_shared = diffie_hellman(&ephemeral_private, &peer_ephemeral_public);
+        let ephemeral_shared = (self.suite.dh().shared)(&ephemeral_private, &peer_ephemeral_public)?;
         let temp = self.suite.hmac(&chaining_key, &ephemeral_shared);
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = self.suite.hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
         let temp = self.suite.hmac(
             &chaining_key,
-            &diffie_hellman(&ephemeral_private, &self.params.peer_static_public)
+            &(self.suite.dh().shared)(&ephemeral_private, &self.params.peer_static_public)?
         );
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = self.suite.hmac(&temp, &[0x01]);
@@ -843,13 +848,3 @@ impl Handshake {
     }
 }
 
-fn diffie_hellman(private: &[u8], public: &[u8]) -> [u8; 32] {
-    let mut shared_secret = [0u8; 32];
-    let rng = RNG::new().unwrap();
-    let mut ecc_private = ECC::import_private_key_ex(private, &[], ECC::SECP256R1, None, None).unwrap();
-    let mut ecc_public = ECC::import_x963_ex(public, ECC::SECP256R1, None, None).unwrap();
-    ecc_private.set_rng(rng).unwrap();
-    let size = ecc_private.shared_secret(&mut ecc_public, &mut shared_secret).unwrap();
-    assert_eq!(size, shared_secret.len());
-    shared_secret
-}
