@@ -272,17 +272,17 @@ pub fn parse_handshake_anon(
     hash = suite.hash(&hash, &peer_ephemeral_public);
     // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
     // initiator.chaining_key = HMAC(temp, 0x1)
-    chaining_key = suite.mac(
-        &suite.mac(&chaining_key, &peer_ephemeral_public),
+    chaining_key = suite.hmac(
+        &suite.hmac(&chaining_key, &peer_ephemeral_public),
         &[0x01],
     );
     // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
     let ephemeral_shared = diffie_hellman(static_private, &peer_ephemeral_public);
-    let temp = suite.mac(&chaining_key, &ephemeral_shared);
+    let temp = suite.hmac(&chaining_key, &ephemeral_shared);
     // initiator.chaining_key = HMAC(temp, 0x1)
-    chaining_key = suite.mac(&temp, &[0x01]);
+    chaining_key = suite.hmac(&temp, &[0x01]);
     // key = HMAC(temp, initiator.chaining_key || 0x2)
-    let key = suite.mac2(&temp, &chaining_key, &[0x02]);
+    let key = suite.hmac2(&temp, &chaining_key, &[0x02]);
 
     let mut peer_static_public = [0u8; PUBLIC_KEY_LEN];
     // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
@@ -437,17 +437,17 @@ impl Handshake {
         hash = self.suite.hash(&hash, &peer_ephemeral_public);
         // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = self.suite.mac(
-            &self.suite.mac(&chaining_key, &peer_ephemeral_public),
+        chaining_key = self.suite.hmac(
+            &self.suite.hmac(&chaining_key, &peer_ephemeral_public),
             &[0x01],
         );
         // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
         let ephemeral_shared = diffie_hellman(&self.params.static_private, &peer_ephemeral_public);
-        let temp = self.suite.mac(&chaining_key, &ephemeral_shared);
+        let temp = self.suite.hmac(&chaining_key, &ephemeral_shared);
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = self.suite.mac(&temp, &[0x01]);
+        chaining_key = self.suite.hmac(&temp, &[0x01]);
         // key = HMAC(temp, initiator.chaining_key || 0x2)
-        let key = self.suite.mac2(&temp, &chaining_key, &[0x02]);
+        let key = self.suite.hmac2(&temp, &chaining_key, &[0x02]);
 
         let mut peer_static_public_decrypted = [0u8; PUBLIC_KEY_LEN];
         // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
@@ -468,11 +468,11 @@ impl Handshake {
         // initiator.hash = HASH(initiator.hash || msg.encrypted_static)
         hash = self.suite.hash(&hash, packet.encrypted_static);
         // temp = HMAC(initiator.chaining_key, DH(initiator.static_private, responder.static_public))
-        let temp = self.suite.mac(&chaining_key, &self.params.static_shared);
+        let temp = self.suite.hmac(&chaining_key, &self.params.static_shared);
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = self.suite.mac(&temp, &[0x01]);
+        chaining_key = self.suite.hmac(&temp, &[0x01]);
         // key = HMAC(temp, initiator.chaining_key || 0x2)
-        let key = self.suite.mac2(&temp, &chaining_key, &[0x02]);
+        let key = self.suite.hmac2(&temp, &chaining_key, &[0x02]);
         // msg.encrypted_timestamp = AEAD(key, 0, TAI64N(), initiator.hash)
         let mut timestamp = [0u8; TIMESTAMP_LEN];
         self.suite.open(&mut timestamp, aead_key(self.suite, &key), 0, packet.encrypted_timestamp, &hash)?;
@@ -519,32 +519,32 @@ impl Handshake {
         // responder.hash = HASH(responder.hash || msg.unencrypted_ephemeral)
         let mut hash = self.suite.hash(&state.hash, &unencrypted_ephemeral);
         // temp = HMAC(responder.chaining_key, msg.unencrypted_ephemeral)
-        let temp = self.suite.mac(&state.chaining_key, &unencrypted_ephemeral);
+        let temp = self.suite.hmac(&state.chaining_key, &unencrypted_ephemeral);
         // responder.chaining_key = HMAC(temp, 0x1)
-        let mut chaining_key = self.suite.mac(&temp, &[0x01]);
+        let mut chaining_key = self.suite.hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.ephemeral_public))
         let ephemeral_shared = diffie_hellman(&state.ephemeral_private, &unencrypted_ephemeral);
-        let temp = self.suite.mac(&chaining_key, &ephemeral_shared);
+        let temp = self.suite.hmac(&chaining_key, &ephemeral_shared);
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = self.suite.mac(&temp, &[0x01]);
+        chaining_key = self.suite.hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
-        let temp = self.suite.mac(
+        let temp = self.suite.hmac(
             &chaining_key,
             &diffie_hellman(&self.params.static_private, &unencrypted_ephemeral)
         );
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = self.suite.mac(&temp, &[0x01]);
+        chaining_key = self.suite.hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, preshared_key)
-        let temp = self.suite.mac(
+        let temp = self.suite.hmac(
             &chaining_key,
             &self.params.preshared_key.unwrap_or([0u8; 32])[..],
         );
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = self.suite.mac(&temp, &[0x01]);
+        chaining_key = self.suite.hmac(&temp, &[0x01]);
         // temp2 = HMAC(temp, responder.chaining_key || 0x2)
-        let temp2 = self.suite.mac2(&temp, &chaining_key, &[0x02]);
+        let temp2 = self.suite.hmac2(&temp, &chaining_key, &[0x02]);
         // key = HMAC(temp, temp2 || 0x3)
-        let key = self.suite.mac2(&temp, &temp2, &[0x03]);
+        let key = self.suite.hmac2(&temp, &temp2, &[0x03]);
         // responder.hash = HASH(responder.hash || temp2)
         hash = self.suite.hash(&hash, &temp2);
         // msg.encrypted_nothing = AEAD(key, 0, [empty], responder.hash)
@@ -561,9 +561,9 @@ impl Handshake {
         // initiator.receiving_key = temp3
         // initiator.sending_key_counter = 0
         // initiator.receiving_key_counter = 0
-        let temp1 = self.suite.mac(&chaining_key, &[]);
-        let temp2 = self.suite.mac(&temp1, &[0x01]);
-        let temp3 = self.suite.mac2(&temp1, &temp2, &[0x02]);
+        let temp1 = self.suite.hmac(&chaining_key, &[]);
+        let temp2 = self.suite.hmac(&temp1, &[0x01]);
+        let temp3 = self.suite.hmac2(&temp1, &temp2, &[0x02]);
 
         let rtt_time = Instant::now().duration_since(state.time_sent);
         self.last_rtt = Some(rtt_time.as_millis() as u32);
@@ -687,14 +687,14 @@ impl Handshake {
         hash = self.suite.hash(&hash, unencrypted_ephemeral);
         // temp = HMAC(initiator.chaining_key, msg.unencrypted_ephemeral)
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = self.suite.mac(&self.suite.mac(&chaining_key, unencrypted_ephemeral), &[0x01]);
+        chaining_key = self.suite.hmac(&self.suite.hmac(&chaining_key, unencrypted_ephemeral), &[0x01]);
         // temp = HMAC(initiator.chaining_key, DH(initiator.ephemeral_private, responder.static_public))
         let ephemeral_shared = diffie_hellman(&ephemeral_private, &self.params.peer_static_public);
-        let temp = self.suite.mac(&chaining_key, &ephemeral_shared);
+        let temp = self.suite.hmac(&chaining_key, &ephemeral_shared);
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = self.suite.mac(&temp, &[0x01]);
+        chaining_key = self.suite.hmac(&temp, &[0x01]);
         // key = HMAC(temp, initiator.chaining_key || 0x2)
-        let key = self.suite.mac2(&temp, &chaining_key, &[0x02]);
+        let key = self.suite.hmac2(&temp, &chaining_key, &[0x02]);
         // msg.encrypted_static = AEAD(key, 0, initiator.static_public, initiator.hash)
         self.suite.seal(
             encrypted_static,
@@ -706,11 +706,11 @@ impl Handshake {
         // initiator.hash = HASH(initiator.hash || msg.encrypted_static)
         hash = self.suite.hash(&hash, encrypted_static);
         // temp = HMAC(initiator.chaining_key, DH(initiator.static_private, responder.static_public))
-        let temp = self.suite.mac(&chaining_key, &self.params.static_shared);
+        let temp = self.suite.hmac(&chaining_key, &self.params.static_shared);
         // initiator.chaining_key = HMAC(temp, 0x1)
-        chaining_key = self.suite.mac(&temp, &[0x01]);
+        chaining_key = self.suite.hmac(&temp, &[0x01]);
         // key = HMAC(temp, initiator.chaining_key || 0x2)
-        let key = self.suite.mac2(&temp, &chaining_key, &[0x02]);
+        let key = self.suite.hmac2(&temp, &chaining_key, &[0x02]);
         // msg.encrypted_timestamp = AEAD(key, 0, TAI64N(), initiator.hash)
         let timestamp = self.stamper.stamp();
         self.suite.seal(encrypted_timestamp, aead_key(self.suite, &key), 0, &timestamp, &hash);
@@ -794,32 +794,32 @@ impl Handshake {
         // responder.hash = HASH(responder.hash || msg.unencrypted_ephemeral)
         hash = self.suite.hash(&hash, unencrypted_ephemeral);
         // temp = HMAC(responder.chaining_key, msg.unencrypted_ephemeral)
-        let temp = self.suite.mac(&chaining_key, unencrypted_ephemeral);
+        let temp = self.suite.hmac(&chaining_key, unencrypted_ephemeral);
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = self.suite.mac(&temp, &[0x01]);
+        chaining_key = self.suite.hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.ephemeral_public))
         let ephemeral_shared = diffie_hellman(&ephemeral_private, &peer_ephemeral_public);
-        let temp = self.suite.mac(&chaining_key, &ephemeral_shared);
+        let temp = self.suite.hmac(&chaining_key, &ephemeral_shared);
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = self.suite.mac(&temp, &[0x01]);
+        chaining_key = self.suite.hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, DH(responder.ephemeral_private, initiator.static_public))
-        let temp = self.suite.mac(
+        let temp = self.suite.hmac(
             &chaining_key,
             &diffie_hellman(&ephemeral_private, &self.params.peer_static_public)
         );
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = self.suite.mac(&temp, &[0x01]);
+        chaining_key = self.suite.hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, preshared_key)
-        let temp = self.suite.mac(
+        let temp = self.suite.hmac(
             &chaining_key,
             &self.params.preshared_key.unwrap_or([0u8; 32])[..],
         );
         // responder.chaining_key = HMAC(temp, 0x1)
-        chaining_key = self.suite.mac(&temp, &[0x01]);
+        chaining_key = self.suite.hmac(&temp, &[0x01]);
         // temp2 = HMAC(temp, responder.chaining_key || 0x2)
-        let temp2 = self.suite.mac2(&temp, &chaining_key, &[0x02]);
+        let temp2 = self.suite.hmac2(&temp, &chaining_key, &[0x02]);
         // key = HMAC(temp, temp2 || 0x3)
-        let key = self.suite.mac2(&temp, &temp2, &[0x03]);
+        let key = self.suite.hmac2(&temp, &temp2, &[0x03]);
         // responder.hash = HASH(responder.hash || temp2)
         hash = self.suite.hash(&hash, &temp2);
         // msg.encrypted_nothing = AEAD(key, 0, [empty], responder.hash)
@@ -833,9 +833,9 @@ impl Handshake {
         // initiator.receiving_key = temp3
         // initiator.sending_key_counter = 0
         // initiator.receiving_key_counter = 0
-        let temp1 = self.suite.mac(&chaining_key, &[]);
-        let temp2 = self.suite.mac(&temp1, &[0x01]);
-        let temp3 = self.suite.mac2(&temp1, &temp2, &[0x02]);
+        let temp1 = self.suite.hmac(&chaining_key, &[]);
+        let temp2 = self.suite.hmac(&temp1, &[0x01]);
+        let temp3 = self.suite.hmac2(&temp1, &temp2, &[0x02]);
 
         let dst = self.append_mac1_and_mac2(local_index, &mut dst[..framed_len])?;
 

@@ -23,6 +23,12 @@ use std::sync::LazyLock;
 use digest::{FixedOutput, KeyInit};
 use wolfssl_wolfcrypt::aes::GCM;
 #[cfg(test)]
+use wolfssl_wolfcrypt::blake2::BLAKE2sHmac;
+#[cfg(test)]
+use wolfssl_wolfcrypt::blake2_digest::Blake2s256;
+#[cfg(test)]
+use wolfssl_wolfcrypt::blake2_mac::Blake2sMac128;
+#[cfg(test)]
 use wolfssl_wolfcrypt::chacha20_poly1305::ChaCha20Poly1305;
 use wolfssl_wolfcrypt::hmac_mac::{HmacSha256, HmacSha384};
 use wolfssl_wolfcrypt::sha::{SHA256, SHA384};
@@ -50,6 +56,20 @@ pub const LEGACY_NAME: &[u8] = b"Noise_IKpsk2_SECP256R1_AesGcm_SHA256";
 /// name. It is the same name the Go implementation uses for this suite, so the
 /// two interoperate.
 pub const SHA384_NAME: &[u8] = b":P-256:HKDF-SHA-384:AEAD_AES_256_GCM";
+
+/// Stock WireGuard's construction string, and its identifier.
+///
+/// The second of the two frozen names that travel with no name on the wire.
+/// Its vocabulary is no more the registry's than the legacy string's is: it
+/// says 25519 where the registries say X25519, ChaChaPoly where they say
+/// AEAD_CHACHA20_POLY1305, and BLAKE2s where they say HKDF-BLAKE2S-256.
+///
+/// The identifier is NOT a deployment choice. Stock hashes exactly these bytes
+/// into its opening transcript, upstream declaring them as a 34 byte array with
+/// no terminator, so a device substituting its own computes a different
+/// transcript and completes no handshake with any stock peer.
+pub const STOCK_NAME: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+pub const STOCK_IDENTIFIER: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
 
 /// The handshake name of a suite whose AEAD is ChaCha20-Poly1305, which is the
 /// same name the Go implementation registers for its own tests.
@@ -156,6 +176,23 @@ fn mac_with<M: KeyInit + digest::Update + FixedOutput>(key: &[u8], parts: &[&[u8
         digest::Update::update(&mut m, part);
     }
     Digest::from_slice(m.finalize_fixed().as_slice())
+}
+
+/// HMAC-BLAKE2s, the primitive stock WireGuard's key derivation is built from.
+///
+/// Hand written rather than `mac_with::<M>` because the wolfcrypt wrapper does
+/// not expose HMAC-BLAKE2s as a `digest` MAC, only as its own `BLAKE2sHmac`
+/// type. Note that wolfCrypt's Final takes the key a SECOND time, which is the
+/// C API's shape and not a mistake here.
+#[cfg(test)]
+fn blake2s_hmac(key: &[u8], parts: &[&[u8]]) -> Digest {
+    let mut h = BLAKE2sHmac::new(key).expect("hmac-blake2s accepts a key of any length");
+    for part in parts {
+        h.update(part).expect("hmac-blake2s update cannot fail on a slice");
+    }
+    let mut out = [0u8; BLAKE2sHmac::DIGEST_SIZE];
+    h.finalize(key, &mut out).expect("hmac-blake2s finalize");
+    Digest::from_slice(&out)
 }
 
 /// The nonce a suite's AEAD takes, carrying the counter and nothing else.
@@ -268,13 +305,28 @@ pub struct Suite {
     /// Hashes two inputs in order. One call covers both `H(x)`, with an empty
     /// second part, and the `H(a || b)` the transcript is built from.
     hash2: fn(&[u8], &[u8]) -> Digest,
-    /// Keyed MAC over chained inputs. This is both the HMAC the key derivation
-    /// is built from and the MAC that mac1 and mac2 are.
+    /// Keyed MAC over chained inputs, for the KEY DERIVATION only.
+    ///
+    /// HKDF is HMAC, and every step of the transcript chain goes through this.
+    /// It is not what fills mac1 and mac2: see `mac`.
+    hmac: fn(&[u8], &[&[u8]]) -> Digest,
+    /// Keyed MAC over chained inputs, for the mac1 and mac2 FIELDS only.
+    ///
+    /// Separate from `hmac` because stock WireGuard's two differ: its key
+    /// derivation is HMAC-BLAKE2s and its mac1 is keyed BLAKE2s truncated to
+    /// 128 bits, which is not an HMAC at all. Every suite wolfGuard has shipped
+    /// uses one primitive for both, so one field served until a suite needed
+    /// two, and `hmac` cannot be the one that moves.
     mac: fn(&[u8], &[&[u8]]) -> Digest,
 
-    /// Hash output length, which is also the transcript length and the width of
-    /// the mac1 and mac2 fields.
+    /// Hash output length, which is also the transcript length.
     pub hash_len: usize,
+    /// Width of the mac1 and mac2 fields, and so of `mac`'s output.
+    ///
+    /// NOT the hash length. Stock WireGuard hashes to 32 bytes and MACs to 16,
+    /// and taking this from the hash is what makes an implementation frame a
+    /// 180 byte initiation where stock frames 148.
+    pub mac_len: usize,
     /// Wire length of a public key.
     pub public_key_len: usize,
     /// Bytes the AEAD adds to a plaintext.
@@ -304,36 +356,68 @@ pub struct Suite {
 /// Length of the tai64n timestamp the initiation carries.
 pub const TIMESTAMP_LEN: usize = 12;
 
+/// What a suite is made of, as named fields.
+///
+/// A struct rather than arguments to `Suite::new`, which had reached nine
+/// positional values and read `65, 16, 16, 32` at every call site. Three more
+/// were needed for stock WireGuard and the next suite will want its own.
+pub struct Spec {
+    pub name: &'static [u8],
+    /// The identifier mixed into the opening transcript after the name.
+    ///
+    /// Per suite, not per build. For every wolfGuard suite this is the
+    /// deployment constant, which is what it was always for; stock WireGuard's
+    /// is part of its construction and cannot be chosen.
+    pub identifier: &'static [u8],
+    pub hash2: fn(&[u8], &[u8]) -> Digest,
+    /// The key derivation's HMAC.
+    pub hmac: fn(&[u8], &[&[u8]]) -> Digest,
+    /// The mac1 and mac2 field MAC, which is a different primitive in at least
+    /// one suite.
+    pub mac: fn(&[u8], &[&[u8]]) -> Digest,
+    /// Width of the mac1 and mac2 fields. Stated rather than taken from the
+    /// hash, because for stock WireGuard the two differ.
+    pub mac_len: usize,
+    pub public_key_len: usize,
+    pub aead_overhead: usize,
+    pub aead_nonce_len: usize,
+    pub aead_key_len: usize,
+    pub aead_seal: fn(usize, &mut [u8], &[u8], u64, &[u8], &[u8]),
+    pub aead_open: fn(usize, &mut [u8], &[u8], u64, &[u8], &[u8]) -> Result<(), WireGuardError>,
+}
+
 impl Suite {
-    fn new(
-        name: &'static [u8],
-        hash2: fn(&[u8], &[u8]) -> Digest,
-        mac: fn(&[u8], &[&[u8]]) -> Digest,
-        public_key_len: usize,
-        aead_overhead: usize,
-        aead_nonce_len: usize,
-        aead_key_len: usize,
-        aead_seal: fn(usize, &mut [u8], &[u8], u64, &[u8], &[u8]),
-        aead_open: fn(usize, &mut [u8], &[u8], u64, &[u8], &[u8]) -> Result<(), WireGuardError>,
-    ) -> Suite {
+    fn new(spec: Spec) -> Suite {
         /* The opening state is derived from the name rather than written out as
          * bytes, which is what lets a second suite exist at all: its chaining
          * key and transcript hash follow from its name with nothing to keep in
          * step by hand. */
-        let initial_chain_key = hash2(name, &[]);
-        let initial_hash = hash2(initial_chain_key.as_slice(), IDENTIFIER);
+        let initial_chain_key = (spec.hash2)(spec.name, &[]);
+        let initial_hash = (spec.hash2)(initial_chain_key.as_slice(), spec.identifier);
+
+        /* A MAC wider than the transcript would overrun every buffer sized by
+         * MAX_HASH_LEN, and one of zero width would make the MAC fields
+         * vanish. Checked here because a suite is built once, at startup, and
+         * because the alternative is discovering it as a slice panic on an
+         * unauthenticated packet. */
+        assert!(
+            spec.mac_len > 0 && spec.mac_len <= initial_chain_key.len(),
+            "a suite's mac must be between 1 byte and its hash length"
+        );
 
         Suite {
-            name,
-            hash2,
-            mac,
+            name: spec.name,
+            hash2: spec.hash2,
+            hmac: spec.hmac,
+            mac: spec.mac,
             hash_len: initial_chain_key.len(),
-            public_key_len,
-            aead_overhead,
-            aead_nonce_len,
-            aead_key_len,
-            aead_seal,
-            aead_open,
+            mac_len: spec.mac_len,
+            public_key_len: spec.public_key_len,
+            aead_overhead: spec.aead_overhead,
+            aead_nonce_len: spec.aead_nonce_len,
+            aead_key_len: spec.aead_key_len,
+            aead_seal: spec.aead_seal,
+            aead_open: spec.aead_open,
             initial_chain_key,
             initial_hash,
         }
@@ -350,12 +434,26 @@ impl Suite {
         (self.hash2)(a, b)
     }
 
-    /// Keyed MAC over one input.
+    /// The key derivation's HMAC over one input.
+    pub fn hmac(&self, key: &[u8], data: &[u8]) -> Digest {
+        (self.hmac)(key, &[data])
+    }
+
+    /// The key derivation's HMAC over two inputs, chained in order.
+    pub fn hmac2(&self, key: &[u8], a: &[u8], b: &[u8]) -> Digest {
+        (self.hmac)(key, &[a, b])
+    }
+
+    /// The mac1 and mac2 field MAC over one input.
+    ///
+    /// Distinct from [`Suite::hmac`]. Using that one here would compute a
+    /// perfectly correct MAC of the wrong construction, and the only symptom
+    /// would be a peer rejecting mac1, which looks exactly like a wrong key.
     pub fn mac(&self, key: &[u8], data: &[u8]) -> Digest {
         (self.mac)(key, &[data])
     }
 
-    /// Keyed MAC over two inputs, chained in order.
+    /// The mac1 and mac2 field MAC over two inputs, chained in order.
     pub fn mac2(&self, key: &[u8], a: &[u8], b: &[u8]) -> Digest {
         (self.mac)(key, &[a, b])
     }
@@ -410,12 +508,12 @@ impl Suite {
             + self.public_key_len
             + (self.public_key_len + self.aead_overhead)
             + (TIMESTAMP_LEN + self.aead_overhead)
-            + 2 * self.hash_len
+            + 2 * self.mac_len
     }
 
     /// Wire length of a handshake response under this suite.
     pub fn response_len(&self) -> usize {
-        4 + 4 + 4 + self.public_key_len + self.aead_overhead + 2 * self.hash_len
+        4 + 4 + 4 + self.public_key_len + self.aead_overhead + 2 * self.mac_len
     }
 
     /// Offset of the mac1 field, which is also the number of leading bytes mac1
@@ -429,13 +527,13 @@ impl Suite {
     /// each other and the handshake completes with mac1 straddling the
     /// mac1/mac2 boundary.
     pub fn mac1_offset(&self, message_len: usize) -> usize {
-        message_len - 2 * self.hash_len
+        message_len - 2 * self.mac_len
     }
 
     /// Offset of the mac2 field, which is also the number of leading bytes mac2
     /// is computed over.
     pub fn mac2_offset(&self, message_len: usize) -> usize {
-        message_len - self.hash_len
+        message_len - self.mac_len
     }
 }
 
@@ -448,33 +546,41 @@ impl std::fmt::Debug for Suite {
 
 /// The deployed suite: P-256, HKDF-SHA-256, AES-256-GCM.
 pub static LEGACY: LazyLock<Suite> = LazyLock::new(|| {
-    Suite::new(
-        LEGACY_NAME,
-        hash2_with::<SHA256>,
-        mac_with::<HmacSha256>,
-        65,
-        16,
-        16,
-        32,
-        aes_gcm_seal,
-        aes_gcm_open,
-    )
+    Suite::new(Spec {
+        name: LEGACY_NAME,
+        identifier: IDENTIFIER,
+        hash2: hash2_with::<SHA256>,
+        hmac: mac_with::<HmacSha256>,
+        /* One primitive in both MAC roles, at the hash's full width, which is
+         * what every deployed wolfGuard does. */
+        mac: mac_with::<HmacSha256>,
+        mac_len: 32,
+        public_key_len: 65,
+        aead_overhead: 16,
+        aead_nonce_len: 16,
+        aead_key_len: 32,
+        aead_seal: aes_gcm_seal,
+        aead_open: aes_gcm_open,
+    })
 });
 
 /// A second suite differing only in its hash, so its messages differ in length
 /// from the deployed suite's and the two can be told apart on the wire.
 pub static SHA384: LazyLock<Suite> = LazyLock::new(|| {
-    Suite::new(
-        SHA384_NAME,
-        hash2_with::<SHA384>,
-        mac_with::<HmacSha384>,
-        65,
-        16,
-        16,
-        32,
-        aes_gcm_seal,
-        aes_gcm_open,
-    )
+    Suite::new(Spec {
+        name: SHA384_NAME,
+        identifier: IDENTIFIER,
+        hash2: hash2_with::<SHA384>,
+        hmac: mac_with::<HmacSha384>,
+        mac: mac_with::<HmacSha384>,
+        mac_len: 48,
+        public_key_len: 65,
+        aead_overhead: 16,
+        aead_nonce_len: 16,
+        aead_key_len: 32,
+        aead_seal: aes_gcm_seal,
+        aead_open: aes_gcm_open,
+    })
 });
 
 /// A suite whose AEAD is neither the deployed one nor the same cipher under
@@ -485,17 +591,55 @@ pub static SHA384: LazyLock<Suite> = LazyLock::new(|| {
 /// differently between the two is the AEAD dispatch and nothing else.
 #[cfg(test)]
 pub static CHACHA20: LazyLock<Suite> = LazyLock::new(|| {
-    Suite::new(
-        CHACHA20_NAME,
-        hash2_with::<SHA384>,
-        mac_with::<HmacSha384>,
-        65,
-        ChaCha20Poly1305::AUTH_TAG_SIZE,
-        ChaCha20Poly1305::IV_SIZE,
-        ChaCha20Poly1305::KEYSIZE,
-        chacha20_poly1305_seal,
-        chacha20_poly1305_open,
-    )
+    Suite::new(Spec {
+        name: CHACHA20_NAME,
+        identifier: IDENTIFIER,
+        hash2: hash2_with::<SHA384>,
+        hmac: mac_with::<HmacSha384>,
+        mac: mac_with::<HmacSha384>,
+        mac_len: 48,
+        public_key_len: 65,
+        aead_overhead: ChaCha20Poly1305::AUTH_TAG_SIZE,
+        aead_nonce_len: ChaCha20Poly1305::IV_SIZE,
+        aead_key_len: ChaCha20Poly1305::KEYSIZE,
+        aead_seal: chacha20_poly1305_seal,
+        aead_open: chacha20_poly1305_open,
+    })
+});
+
+/// Stock WireGuard's suite as far as its GEOMETRY goes, for tests only.
+///
+/// Its hash, both MACs and its AEAD are the real ones, so the message lengths
+/// it reports are the real ones. What it does not yet have is a key exchange:
+/// `Suite` has no slot for one, and X25519 is the remaining structural change
+/// in WOLFGUARD-AGILITY-6ytx.49.8. So this cannot run a handshake, and it is
+/// not in `all()`, which is what `served` means here.
+///
+/// It is still worth having now. The lengths it reports, 148 and 92, were
+/// MEASURED on the wire between the in-tree kernel wireguard module and
+/// upstream wireguard-go in 6ytx.49.1, so asserting them pins this tree's
+/// geometry against two implementations that are not ours, and it pins the one
+/// change this bead has already made: that the MAC width comes from the suite
+/// rather than from the hash.
+#[cfg(test)]
+pub static STOCK_GEOMETRY: LazyLock<Suite> = LazyLock::new(|| {
+    Suite::new(Spec {
+        name: STOCK_NAME,
+        identifier: STOCK_IDENTIFIER,
+        hash2: hash2_with::<Blake2s256>,
+        /* The two MAC roles diverge here, and only here. Stock derives keys
+         * with HMAC-BLAKE2s and fills mac1 and mac2 with keyed BLAKE2s
+         * truncated to 128 bits, which is not an HMAC at all. */
+        hmac: blake2s_hmac,
+        mac: mac_with::<Blake2sMac128>,
+        mac_len: 16,
+        public_key_len: 32,
+        aead_overhead: ChaCha20Poly1305::AUTH_TAG_SIZE,
+        aead_nonce_len: ChaCha20Poly1305::IV_SIZE,
+        aead_key_len: ChaCha20Poly1305::KEYSIZE,
+        aead_seal: chacha20_poly1305_seal,
+        aead_open: chacha20_poly1305_open,
+    })
 });
 
 /// The suites this build can resolve.
@@ -831,13 +975,111 @@ mod tests {
         assert!(!name_valid(&big), "a name one byte over the cap was accepted");
     }
 
+    /// Stock WireGuard's message lengths, from this tree's own geometry.
+    ///
+    /// 148 and 92 are not arithmetic repeated back here. They were measured on
+    /// the wire in 6ytx.49.1, between the in-tree kernel wireguard module and
+    /// upstream wireguard-go, neither of which is ours. 64 is the cookie reply
+    /// stock frames, and is NOT asserted yet: this tree still hardcodes a 72
+    /// byte reply with a 16 byte nonce in mod.rs, which is the next change in
+    /// this bead.
+    #[test]
+    fn stock_geometry_matches_stock_wireguard() {
+        let s = &*STOCK_GEOMETRY;
+        assert_eq!(s.initiation_len(), 148, "stock frames a 148 byte initiation");
+        assert_eq!(s.response_len(), 92, "stock frames a 92 byte response");
+
+        /* The two quantities that make those come out, and the reason the
+         * first attempt at this gave 180 and 124: BLAKE2s-256 hashes to 32 and
+         * stock's MAC fields are 16. */
+        assert_eq!(s.hash_len, 32);
+        assert_eq!(s.mac_len, 16);
+        assert_ne!(
+            s.hash_len, s.mac_len,
+            "this suite exists to exercise a mac narrower than the hash"
+        );
+
+        /* Nameless, being one of the two frozen constructions. A name tail
+         * would add 38 bytes and no stock peer would recognise the result. */
+        assert!(!s.carries_wire_name());
+        assert_eq!(s.framed_initiation_len(), 148);
+    }
+
+    /// The two MAC roles must be different primitives, not one truncated.
+    ///
+    /// This is the mistake the split exists to prevent. Both are keyed MACs
+    /// over the same hash, both produce plausible bytes, and one standing in
+    /// for the other fails only as a peer rejecting mac1, which is
+    /// indistinguishable from a wrong key. Truncating the HMAC to 16 bytes is
+    /// the specific wrong thing a reasonable implementation would do.
+    #[test]
+    fn stock_separates_the_kdf_hmac_from_the_field_mac() {
+        let s = &*STOCK_GEOMETRY;
+        let key = [7u8; 32];
+        let msg = b"the message both roles are computed over";
+
+        let field = s.mac(&key, msg);
+        let kdf = s.hmac(&key, msg);
+
+        assert_eq!(field.len(), 16, "the field mac fills a 16 byte field");
+        assert_eq!(kdf.len(), 32, "the kdf hmac is a whole BLAKE2s digest");
+        assert_ne!(
+            field.as_slice(),
+            &kdf.as_slice()[..16],
+            "keyed BLAKE2s-128 equals the HMAC truncated, so one could stand in for the other"
+        );
+    }
+
+    /// A suite's identifier reaches its opening transcript, and only its hash.
+    ///
+    /// Stock's identifier is part of its construction. Getting it wrong frames
+    /// every message at exactly the right length and completes no handshake,
+    /// which is the least legible failure available.
+    #[test]
+    fn the_identifier_is_per_suite() {
+        let stock = &*STOCK_GEOMETRY;
+
+        /* The same primitives under this deployment's identifier instead. */
+        let wolf = Suite::new(Spec {
+            name: STOCK_NAME,
+            identifier: IDENTIFIER,
+            hash2: hash2_with::<Blake2s256>,
+            hmac: blake2s_hmac,
+            mac: mac_with::<Blake2sMac128>,
+            mac_len: 16,
+            public_key_len: 32,
+            aead_overhead: ChaCha20Poly1305::AUTH_TAG_SIZE,
+            aead_nonce_len: ChaCha20Poly1305::IV_SIZE,
+            aead_key_len: ChaCha20Poly1305::KEYSIZE,
+            aead_seal: chacha20_poly1305_seal,
+            aead_open: chacha20_poly1305_open,
+        });
+
+        assert_ne!(
+            stock.initial_hash.as_slice(),
+            wolf.initial_hash.as_slice(),
+            "the identifier does not reach the opening hash"
+        );
+        assert_eq!(
+            stock.initial_chain_key.as_slice(),
+            wolf.initial_chain_key.as_slice(),
+            "the chain key is H(name) and must carry no identifier"
+        );
+    }
+
     /// The MAC fields have to land where the suite says, measured forwards.
+    ///
+    /// Against mac_len, not hash_len. They are equal in every suite shipped so
+    /// far, which is exactly why the distinction has to be asserted rather than
+    /// left to coincide: stock WireGuard hashes to 32 and MACs to 16, and a
+    /// geometry taken from the hash frames a 180 byte initiation where stock
+    /// frames 148.
     #[test]
     fn mac_offsets_follow_the_suite() {
         for s in all() {
             let len = s.initiation_len();
-            assert_eq!(s.mac2_offset(len) - s.mac1_offset(len), s.hash_len);
-            assert_eq!(len - s.mac2_offset(len), s.hash_len);
+            assert_eq!(s.mac2_offset(len) - s.mac1_offset(len), s.mac_len);
+            assert_eq!(len - s.mac2_offset(len), s.mac_len);
         }
         /* The deployed suite's offsets, written out, so this fails if the
          * arithmetic drifts rather than only being self-consistent. */
