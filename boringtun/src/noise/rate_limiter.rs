@@ -1,4 +1,3 @@
-use super::handshake::{hmac_sha256_mac_16, hmac_sha256_mac_32_2};
 use crate::noise::handshake::{LABEL_COOKIE, LABEL_MAC1};
 use crate::noise::suite::{self, Digest, Suite};
 use crate::noise::{HandshakeInit, HandshakeResponse, Packet, Tunn, TunnResult, WireGuardError};
@@ -17,13 +16,18 @@ use ring::constant_time::verify_slices_are_equal;
 use wolfssl_wolfcrypt::aes::GCM;
 
 const COOKIE_REFRESH: u64 = 128; // Use 128 and not 120 so the compiler can optimize out the division
-const COOKIE_SIZE: usize = 32;
-const COOKIE_NONCE_SIZE: usize = 16;
+/// The longest cookie any suite here uses, for stack buffers. Used to the
+/// suite's own cookie_len().
+const MAX_COOKIE_SIZE: usize = 48;
+/// The longest cookie reply nonce any suite here uses, XChaCha20's 24.
+const MAX_COOKIE_NONCE_SIZE: usize = 24;
 
 /// How often should reset count in seconds
 const RESET_PERIOD: u64 = 1;
 
-type Cookie = [u8; COOKIE_SIZE];
+/// A cookie, which is MAC-sized and so not one length any more: 16 under stock
+/// WireGuard, 32 under the deployed suite, 48 under SHA-384.
+type Cookie = Digest;
 
 /// There are two places where WireGuard requires "randomness" for cookies
 /// * The 16 byte nonce in the cookie massage - here the only goal is to avoid nonce reuse
@@ -103,7 +107,15 @@ impl RateLimiter {
     }
 
     /// Compute the correct cookie value based on the current secret value and the source IP
-    fn current_cookie(&self, addr: IpAddr) -> Cookie {
+    ///
+    /// Through the SUITE's MAC, which is what makes the result the suite's
+    /// cookie length without truncating or stretching anything. It used to be
+    /// a hardcoded HMAC-SHA256, on the stated grounds that this secret is
+    /// never derived by a peer and so has no interoperability requirement.
+    /// That reasoning is still true of the ALGORITHM and was never true of the
+    /// length: a 32 byte output cannot fill SHA-384's 48 byte cookie at all,
+    /// and it is the one place the three implementations can simply agree.
+    fn current_cookie(&self, suite: &Suite, addr: IpAddr) -> Cookie {
         let mut addr_bytes = [0u8; 16];
 
         match addr {
@@ -116,13 +128,23 @@ impl RateLimiter {
         let cur_counter = Instant::now().duration_since(self.start_time).as_secs() / COOKIE_REFRESH;
 
         // Next we derive the cookie
-        hmac_sha256_mac_32_2(&self.secret_key, &cur_counter.to_le_bytes(), &addr_bytes)
+        suite.mac2(&self.secret_key, &cur_counter.to_le_bytes(), &addr_bytes)
     }
 
-    fn nonce(&self) -> [u8; COOKIE_NONCE_SIZE] {
+    /// A nonce for one cookie reply, of the suite's cookie nonce length.
+    ///
+    /// Still a COUNTER through a keyed hash rather than random bytes, which is
+    /// the existing design and the stronger one: the key is derived from the
+    /// device's static public key and is therefore the same for every reply it
+    /// ever sends, so a repeated nonce is a real failure rather than a remote
+    /// one. The counter gives none, where random bytes give a birthday bound.
+    ///
+    /// Taken from the KDF hash rather than the MAC, because the output has to
+    /// cover 24 bytes for stock WireGuard and the MAC is only 16 there.
+    fn nonce(&self, suite: &Suite, out: &mut [u8]) {
         let ctr = self.nonce_ctr.fetch_add(1, Ordering::Relaxed);
-
-        hmac_sha256_mac_16(&self.nonce_key, &ctr.to_le_bytes())
+        let wide = suite.hmac(&self.nonce_key, &ctr.to_le_bytes());
+        out.copy_from_slice(&wide[..out.len()]);
     }
 
     fn is_under_load(&self) -> bool {
@@ -145,29 +167,35 @@ impl RateLimiter {
         mac1: &[u8],
         dst: &'a mut [u8],
     ) -> Result<&'a mut [u8], WireGuardError> {
-        if dst.len() < super::COOKIE_REPLY_SZ {
+        if dst.len() < suite.cookie_reply_len() {
             return Err(WireGuardError::DestinationBufferTooSmall);
         }
 
         let (message_type, rest) = dst.split_at_mut(4);
         let (receiver_index, rest) = rest.split_at_mut(4);
-        let (nonce, encrypted_cookie) = rest.split_at_mut(COOKIE_NONCE_SIZE);
+        let (nonce, rest) = rest.split_at_mut(suite.cookie_nonce_len);
+        let (encrypted_cookie, _) =
+            rest.split_at_mut(suite.cookie_len() + suite.aead_overhead);
 
         // msg.message_type = 3
         // msg.reserved_zero = { 0, 0, 0 }
         message_type.copy_from_slice(&super::COOKIE_REPLY.to_le_bytes());
         // msg.receiver_index = little_endian(initiator.sender_index)
         receiver_index.copy_from_slice(&idx.to_le_bytes());
-        nonce.copy_from_slice(&self.nonce()[..]);
+        self.nonce(suite, nonce);
 
-        let (cipher_out, tag_out) = encrypted_cookie.split_at_mut(cookie.len());
-        let mut gcm = GCM::new().map_err(|_| WireGuardError::DestinationBufferTooSmall)?;
-        gcm.init(&self.keys_for(suite)?.cookie_key)
-            .map_err(|_| WireGuardError::DestinationBufferTooSmall)?;
-        gcm.encrypt(&cookie, cipher_out, nonce, mac1, tag_out)
-            .map_err(|_| WireGuardError::DestinationBufferTooSmall)?;
+        /* Through the suite's COOKIE aead, which for stock WireGuard is
+         * XChaCha20-Poly1305 where its handshake aead is ChaCha20. This sealed
+         * with AES-GCM whatever the suite was. */
+        suite.seal_cookie(
+            encrypted_cookie,
+            &self.keys_for(suite)?.cookie_key,
+            nonce,
+            &cookie,
+            mac1,
+        )?;
 
-        Ok(&mut dst[..super::COOKIE_REPLY_SZ])
+        Ok(&mut dst[..suite.cookie_reply_len()])
     }
 
     /// Verify the MAC fields on the datagram, and apply rate limiting if needed
@@ -215,7 +243,7 @@ impl RateLimiter {
                 };
 
                 // Only given an address can we validate mac2
-                let cookie = self.current_cookie(addr);
+                let cookie = self.current_cookie(suite, addr);
                 let computed_mac2 = suite.mac2(&cookie, msg, mac1);
 
                 if verify_slices_are_equal(&computed_mac2, mac2).is_err() {

@@ -23,13 +23,11 @@ use std::sync::LazyLock;
 use digest::{FixedOutput, KeyInit};
 use wolfssl_wolfcrypt::aes::GCM;
 #[cfg(any(test, feature = "stock-interop"))]
-use wolfssl_wolfcrypt::blake2::BLAKE2sHmac;
+use wolfssl_wolfcrypt::blake2::{BLAKE2s, BLAKE2sHmac};
 #[cfg(any(test, feature = "stock-interop"))]
 use wolfssl_wolfcrypt::blake2_digest::Blake2s256;
 #[cfg(any(test, feature = "stock-interop"))]
-use wolfssl_wolfcrypt::blake2_mac::Blake2sMac128;
-#[cfg(any(test, feature = "stock-interop"))]
-use wolfssl_wolfcrypt::chacha20_poly1305::ChaCha20Poly1305;
+use wolfssl_wolfcrypt::chacha20_poly1305::{ChaCha20Poly1305, XChaCha20Poly1305};
 use wolfssl_wolfcrypt::hmac_mac::{HmacSha256, HmacSha384};
 use wolfssl_wolfcrypt::sha::{SHA256, SHA384};
 
@@ -107,7 +105,11 @@ pub struct Digest {
 
 impl Digest {
     /// Builds a digest from bytes, which must fit the maximum.
-    fn from_slice(src: &[u8]) -> Digest {
+    ///
+    /// Visible to the crate because a cookie is MAC-sized material that the
+    /// handshake has to hold: it arrives sealed, is opened into a suite-sized
+    /// buffer, and is then kept as the key mac2 is computed under.
+    pub(crate) fn from_slice(src: &[u8]) -> Digest {
         assert!(
             src.len() <= MAX_HASH_LEN,
             "a {} byte digest does not fit the {} byte maximum",
@@ -178,6 +180,29 @@ fn mac_with<M: KeyInit + digest::Update + FixedOutput>(key: &[u8], parts: &[&[u8
     }
     Digest::from_slice(m.finalize_fixed().as_slice())
 }
+
+/// Keyed BLAKE2s at 128 bits: stock WireGuard's mac1 and mac2 primitive.
+///
+/// Hand written rather than `mac_with::<Blake2sMac128>` because that wrapper
+/// declares its key size as exactly 32 bytes, and mac2's key is the COOKIE,
+/// which is mac-sized and so 16 under this suite. BLAKE2s itself takes any key
+/// from 1 to 32 bytes, which is what stock relies on:
+/// blake2s(mac2, message, cookie, 16, len, 16).
+#[cfg(any(test, feature = "stock-interop"))]
+fn blake2s_keyed_mac(key: &[u8], parts: &[&[u8]]) -> Digest {
+    let mut h = BLAKE2s::new_with_key(STOCK_MAC_LEN, key)
+        .expect("blake2s takes a key of 1 to 32 bytes");
+    for part in parts {
+        h.update(part).expect("blake2s update cannot fail on a slice");
+    }
+    let mut out = [0u8; STOCK_MAC_LEN];
+    h.finalize(&mut out).expect("blake2s finalize");
+    Digest::from_slice(&out)
+}
+
+/// Stock WireGuard's MAC field width, which is also its cookie length.
+#[cfg(any(test, feature = "stock-interop"))]
+pub const STOCK_MAC_LEN: usize = 16;
 
 /// HMAC-BLAKE2s, the primitive stock WireGuard's key derivation is built from.
 ///
@@ -251,6 +276,81 @@ fn aes_gcm_open(
         .map_err(|_| WireGuardError::InvalidAeadTag)?;
     Ok(())
 }
+
+/// Seals a cookie with AES-256-GCM, appending the tag.
+///
+/// Separate from `aes_gcm_seal` because a cookie reply's nonce is RANDOM, not
+/// a counter: it is the only nonce on the wire, and the key is derived from the
+/// responder's static public key and so is the same for every reply the device
+/// ever sends.
+fn aes_gcm_cookie_seal(
+    dst: &mut [u8],
+    key: &[u8],
+    nonce: &[u8],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<(), WireGuardError> {
+    let (cipher_out, tag_out) = dst.split_at_mut(plaintext.len());
+    let mut gcm = GCM::new().map_err(|_| WireGuardError::InvalidAeadTag)?;
+    gcm.init(key).map_err(|_| WireGuardError::InvalidAeadTag)?;
+    gcm.encrypt(plaintext, cipher_out, nonce, aad, tag_out)
+        .map_err(|_| WireGuardError::InvalidAeadTag)?;
+    Ok(())
+}
+
+/// Opens a cookie sealed with AES-256-GCM, where `data` carries the tag.
+fn aes_gcm_cookie_open(
+    dst: &mut [u8],
+    key: &[u8],
+    nonce: &[u8],
+    data: &[u8],
+    aad: &[u8],
+) -> Result<(), WireGuardError> {
+    if data.len() < AEAD_TAG_LEN {
+        return Err(WireGuardError::InvalidAeadTag);
+    }
+    let (body, tag) = data.split_at(data.len() - AEAD_TAG_LEN);
+    let mut gcm = GCM::new().map_err(|_| WireGuardError::InvalidAeadTag)?;
+    gcm.init(key).map_err(|_| WireGuardError::InvalidAeadTag)?;
+    gcm.decrypt(body, dst, nonce, aad, tag)
+        .map_err(|_| WireGuardError::InvalidAeadTag)?;
+    Ok(())
+}
+
+/// Seals a cookie with XChaCha20-Poly1305, which is what stock WireGuard uses
+/// for this one message.
+///
+/// XCHACHA, not ChaCha20. It derives a subkey from the first 16 nonce bytes and
+/// then runs ChaCha20 with the remaining 8, which is what lets the nonce be 24
+/// bytes and random rather than 12 and a counter. It is the reason a stock
+/// cookie reply is 64 bytes and not 52.
+#[cfg(any(test, feature = "stock-interop"))]
+fn xchacha20_poly1305_cookie_seal(
+    dst: &mut [u8],
+    key: &[u8],
+    nonce: &[u8],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<(), WireGuardError> {
+    XChaCha20Poly1305::encrypt(key, nonce, aad, plaintext, dst)
+        .map_err(|_| WireGuardError::InvalidAeadTag)
+}
+
+/// Opens a cookie sealed with XChaCha20-Poly1305, where `data` carries the tag.
+#[cfg(any(test, feature = "stock-interop"))]
+fn xchacha20_poly1305_cookie_open(
+    dst: &mut [u8],
+    key: &[u8],
+    nonce: &[u8],
+    data: &[u8],
+    aad: &[u8],
+) -> Result<(), WireGuardError> {
+    XChaCha20Poly1305::decrypt(key, nonce, aad, data, dst)
+        .map_err(|_| WireGuardError::InvalidAeadTag)
+}
+
+/// The tag length every AEAD here adds.
+const AEAD_TAG_LEN: usize = 16;
 
 /// Encrypts in place with ChaCha20-Poly1305, appending the tag.
 ///
@@ -342,6 +442,13 @@ pub struct Suite {
     pub aead_overhead: usize,
     /// Nonce length the AEAD takes.
     pub aead_nonce_len: usize,
+    /// Nonce length the COOKIE AEAD takes, which is not always the handshake
+    /// AEAD's.
+    ///
+    /// The cookie reply is the only message carrying a nonce on the wire. Stock
+    /// WireGuard seals it with XChaCha20-Poly1305 at 24 bytes while its
+    /// handshake AEAD takes 12.
+    pub cookie_nonce_len: usize,
     /// Key length the AEAD takes.
     ///
     /// This is not the hash length, and conflating the two is how a SHA-384
@@ -355,6 +462,11 @@ pub struct Suite {
     aead_seal: fn(usize, &mut [u8], &[u8], u64, &[u8], &[u8]),
     /// Authenticates and decrypts, where the input carries the tag.
     aead_open: fn(usize, &mut [u8], &[u8], u64, &[u8], &[u8]) -> Result<(), WireGuardError>,
+
+    /// Seals a cookie. Its nonce is random rather than a counter.
+    cookie_seal: fn(&mut [u8], &[u8], &[u8], &[u8], &[u8]) -> Result<(), WireGuardError>,
+    /// Opens a cookie, where the input carries the tag.
+    cookie_open: fn(&mut [u8], &[u8], &[u8], &[u8], &[u8]) -> Result<(), WireGuardError>,
 
     /// The opening chaining key, `H(name)`.
     pub initial_chain_key: Digest,
@@ -395,6 +507,11 @@ pub struct Spec {
     pub aead_key_len: usize,
     pub aead_seal: fn(usize, &mut [u8], &[u8], u64, &[u8], &[u8]),
     pub aead_open: fn(usize, &mut [u8], &[u8], u64, &[u8], &[u8]) -> Result<(), WireGuardError>,
+    /// The COOKIE AEAD's nonce length and its two operations. Usually the same
+    /// construction as the handshake AEAD, and in every wolfGuard suite it is.
+    pub cookie_nonce_len: usize,
+    pub cookie_seal: fn(&mut [u8], &[u8], &[u8], &[u8], &[u8]) -> Result<(), WireGuardError>,
+    pub cookie_open: fn(&mut [u8], &[u8], &[u8], &[u8], &[u8]) -> Result<(), WireGuardError>,
 }
 
 impl Suite {
@@ -430,6 +547,9 @@ impl Suite {
             aead_key_len: spec.aead_key_len,
             aead_seal: spec.aead_seal,
             aead_open: spec.aead_open,
+            cookie_nonce_len: spec.cookie_nonce_len,
+            cookie_seal: spec.cookie_seal,
+            cookie_open: spec.cookie_open,
             initial_chain_key,
             initial_hash,
         }
@@ -528,6 +648,55 @@ impl Suite {
             + 2 * self.mac_len
     }
 
+    /// Length of a cookie, which is this suite's MAC length.
+    ///
+    /// There is no separate quantity. A cookie IS a MAC output: the responder
+    /// computes it as a keyed hash of the source address under its own rotating
+    /// secret, and mac2 is then keyed BY it. Its other role, as that key,
+    /// constrains nothing, since both HMAC and keyed BLAKE2s take arbitrary key
+    /// lengths.
+    ///
+    /// The rule predicts rather than fits. Stock WireGuard is 16 and 16, the
+    /// deployed suite is 32 and 32, neither chosen by us, and applying it to
+    /// stock gives a 64 byte cookie reply, which is upstream's number arrived
+    /// at without being told.
+    pub fn cookie_len(&self) -> usize {
+        self.mac_len
+    }
+
+    /// Wire length of a cookie reply under this suite.
+    ///
+    /// Four bytes of type, four of receiver index, the nonce, then the sealed
+    /// cookie. 64 under stock, 72 under the deployed suite, 88 under SHA-384.
+    /// This was a single constant, 72, for every suite.
+    pub fn cookie_reply_len(&self) -> usize {
+        4 + 4 + self.cookie_nonce_len + self.cookie_len() + self.aead_overhead
+    }
+
+    /// Seals a cookie under this suite's cookie AEAD.
+    pub fn seal_cookie(
+        &self,
+        dst: &mut [u8],
+        key: &[u8],
+        nonce: &[u8],
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<(), WireGuardError> {
+        (self.cookie_seal)(dst, key, nonce, plaintext, aad)
+    }
+
+    /// Opens a cookie sealed under this suite's cookie AEAD.
+    pub fn open_cookie(
+        &self,
+        dst: &mut [u8],
+        key: &[u8],
+        nonce: &[u8],
+        data: &[u8],
+        aad: &[u8],
+    ) -> Result<(), WireGuardError> {
+        (self.cookie_open)(dst, key, nonce, data, aad)
+    }
+
     /// Wire length of a handshake response under this suite.
     pub fn response_len(&self) -> usize {
         4 + 4 + 4 + self.public_key_len + self.aead_overhead + 2 * self.mac_len
@@ -578,6 +747,12 @@ pub static LEGACY: LazyLock<Suite> = LazyLock::new(|| {
         aead_key_len: 32,
         aead_seal: aes_gcm_seal,
         aead_open: aes_gcm_open,
+        /* One construction for both AEAD roles: deployed wolfGuard seals a
+         * cookie reply with the same AES-GCM, at the same 16 byte nonce, as
+         * the handshake. */
+        cookie_nonce_len: 16,
+        cookie_seal: aes_gcm_cookie_seal,
+        cookie_open: aes_gcm_cookie_open,
     })
 });
 
@@ -597,6 +772,9 @@ pub static SHA384: LazyLock<Suite> = LazyLock::new(|| {
         aead_key_len: 32,
         aead_seal: aes_gcm_seal,
         aead_open: aes_gcm_open,
+        cookie_nonce_len: 16,
+        cookie_seal: aes_gcm_cookie_seal,
+        cookie_open: aes_gcm_cookie_open,
     })
 });
 
@@ -621,6 +799,9 @@ pub static CHACHA20: LazyLock<Suite> = LazyLock::new(|| {
         aead_key_len: ChaCha20Poly1305::KEYSIZE,
         aead_seal: chacha20_poly1305_seal,
         aead_open: chacha20_poly1305_open,
+        cookie_nonce_len: ChaCha20Poly1305::IV_SIZE,
+        cookie_seal: aes_gcm_cookie_seal,
+        cookie_open: aes_gcm_cookie_open,
     })
 });
 
@@ -648,14 +829,20 @@ pub static STOCK: LazyLock<Suite> = LazyLock::new(|| {
          * with HMAC-BLAKE2s and fills mac1 and mac2 with keyed BLAKE2s
          * truncated to 128 bits, which is not an HMAC at all. */
         hmac: blake2s_hmac,
-        mac: mac_with::<Blake2sMac128>,
-        mac_len: 16,
+        mac: blake2s_keyed_mac,
+        mac_len: STOCK_MAC_LEN,
         dh: &dh::X25519,
         aead_overhead: ChaCha20Poly1305::AUTH_TAG_SIZE,
         aead_nonce_len: ChaCha20Poly1305::IV_SIZE,
         aead_key_len: ChaCha20Poly1305::KEYSIZE,
         aead_seal: chacha20_poly1305_seal,
         aead_open: chacha20_poly1305_open,
+        /* XChaCha20 at 24 bytes for the cookie reply, where the handshake
+         * AEAD is ChaCha20 at 12. The one suite where the two differ, and the
+         * reason a stock reply is 64 bytes. */
+        cookie_nonce_len: XChaCha20Poly1305::IV_SIZE,
+        cookie_seal: xchacha20_poly1305_cookie_seal,
+        cookie_open: xchacha20_poly1305_cookie_open,
     })
 });
 
@@ -680,6 +867,24 @@ pub fn all() -> [&'static Suite; 2] {
 #[cfg(any(test, feature = "stock-interop"))]
 pub fn all() -> [&'static Suite; 3] {
     [&LEGACY, &SHA384, &STOCK]
+}
+
+/// The longest cookie reply any suite here frames, for stack buffers.
+///
+/// 4 + 4 + a 24 byte XChaCha nonce + a 48 byte SHA-384 cookie + a 16 byte tag.
+/// No single suite reaches it: stock has the long nonce and the short cookie,
+/// SHA-384 the reverse. It is a bound, not a length, and a length handed to a
+/// cryptographic call comes from the suite.
+pub const MAX_COOKIE_REPLY_LEN: usize = 4 + 4 + 24 + MAX_HASH_LEN + 16;
+
+/// Does any served suite frame a cookie reply of this length?
+///
+/// A pre-authentication plausibility gate, nothing more. A cookie reply used to
+/// be one length for every suite and is now the suite's, so the parser cannot
+/// check it exactly: the reply is routed by the receiver index it carries, and
+/// the suite is not known until the peer is. The exact check happens there.
+pub fn any_cookie_reply_len(len: usize) -> bool {
+    all().iter().any(|s| s.cookie_reply_len() == len)
 }
 
 /// Resolves a handshake name to a suite.
@@ -1006,6 +1211,88 @@ mod tests {
         assert!(!name_valid(&big), "a name one byte over the cap was accepted");
     }
 
+    /// The cookie reply's length is the suite's, and these are the other
+    /// implementations' numbers.
+    ///
+    /// 72 is what the kernel static_asserts and what this tree's own constant
+    /// used to be for EVERY suite. 88 is what the kernel frames for SHA-384.
+    /// 64 is stock WireGuard's, and it falls out of the rule rather than being
+    /// configured: a cookie is a MAC output, so its length is the MAC's, and
+    /// stock's MAC is 16.
+    #[test]
+    fn the_cookie_reply_length_follows_the_suite() {
+        for (what, s, want) in [
+            ("legacy", &*LEGACY, 72),
+            ("sha384", &*SHA384, 88),
+            ("stock", &*STOCK, 64),
+        ] {
+            assert_eq!(s.cookie_reply_len(), want, "{what} cookie reply");
+            assert_eq!(s.cookie_len(), s.mac_len, "{what} cookie is a mac output");
+        }
+
+        /* A single constant cannot serve three lengths, which is what it was
+         * doing. */
+        assert_ne!(LEGACY.cookie_reply_len(), STOCK.cookie_reply_len());
+        assert_ne!(LEGACY.cookie_reply_len(), SHA384.cookie_reply_len());
+
+        /* And the gate the parser uses accepts exactly those three. */
+        for s in all() {
+            assert!(any_cookie_reply_len(s.cookie_reply_len()));
+        }
+        assert!(!any_cookie_reply_len(1), "an absurd length was accepted");
+        assert!(
+            !any_cookie_reply_len(LEGACY.cookie_reply_len() + 1),
+            "a length no suite frames was accepted"
+        );
+    }
+
+    /// Stock's cookie AEAD is a different construction from its handshake
+    /// AEAD, and the sealed cookie round trips under it.
+    ///
+    /// XChaCha20 at a 24 byte nonce against ChaCha20 at 12. Sealing a stock
+    /// cookie with the handshake AEAD would frame a 52 byte reply and still
+    /// round trip against itself, which is why the nonce length is asserted
+    /// rather than only the round trip.
+    #[test]
+    fn a_cookie_round_trips_under_each_suites_cookie_aead() {
+        for s in all() {
+            let key = vec![0x5Au8; s.aead_key_len];
+            let nonce = vec![0xA5u8; s.cookie_nonce_len];
+            let cookie = vec![0x33u8; s.cookie_len()];
+            let aad = b"the mac1 this reply answers";
+
+            let mut sealed = vec![0u8; s.cookie_len() + s.aead_overhead];
+            s.seal_cookie(&mut sealed, &key, &nonce, &cookie, aad)
+                .expect("sealing a cookie");
+
+            let mut opened = vec![0u8; s.cookie_len()];
+            s.open_cookie(&mut opened, &key, &nonce, &sealed, aad)
+                .expect("opening a cookie");
+            assert_eq!(opened, cookie, "{:?} did not round trip", s);
+
+            /* A tampered tag must be refused, or the round trip above would
+             * pass against something that ignored the tag. */
+            let mut bad = sealed.clone();
+            let last = bad.len() - 1;
+            bad[last] ^= 1;
+            assert!(
+                s.open_cookie(&mut opened, &key, &nonce, &bad, aad).is_err(),
+                "{:?} opened a cookie with a flipped tag bit",
+                s
+            );
+            assert!(
+                s.open_cookie(&mut opened, &key, &nonce, &sealed, b"other").is_err(),
+                "{:?} opened a cookie under the wrong additional data",
+                s
+            );
+        }
+
+        /* The one suite where the cookie aead is not the handshake aead. */
+        assert_eq!(STOCK.aead_nonce_len, 12, "stock's handshake aead takes 12");
+        assert_eq!(STOCK.cookie_nonce_len, 24, "stock's cookie aead takes 24");
+        assert_eq!(LEGACY.aead_nonce_len, LEGACY.cookie_nonce_len);
+    }
+
     /// Stock WireGuard's message lengths, from this tree's own geometry.
     ///
     /// 148 and 92 are not arithmetic repeated back here. They were measured on
@@ -1076,14 +1363,17 @@ mod tests {
             identifier: IDENTIFIER,
             hash2: hash2_with::<Blake2s256>,
             hmac: blake2s_hmac,
-            mac: mac_with::<Blake2sMac128>,
-            mac_len: 16,
+            mac: blake2s_keyed_mac,
+            mac_len: STOCK_MAC_LEN,
             dh: &dh::X25519,
             aead_overhead: ChaCha20Poly1305::AUTH_TAG_SIZE,
             aead_nonce_len: ChaCha20Poly1305::IV_SIZE,
             aead_key_len: ChaCha20Poly1305::KEYSIZE,
             aead_seal: chacha20_poly1305_seal,
             aead_open: chacha20_poly1305_open,
+            cookie_nonce_len: XChaCha20Poly1305::IV_SIZE,
+            cookie_seal: xchacha20_poly1305_cookie_seal,
+            cookie_open: xchacha20_poly1305_cookie_open,
         });
 
         assert_ne!(

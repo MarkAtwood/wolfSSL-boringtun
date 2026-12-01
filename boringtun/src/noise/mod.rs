@@ -85,7 +85,6 @@ pub(crate) const HANDSHAKE_RESP: MessageType = 2;
 const COOKIE_REPLY: MessageType = 3;
 const DATA: MessageType = 4;
 
-const COOKIE_REPLY_SZ: usize = 72;
 const DATA_OVERHEAD_SZ: usize = 32;
 
 #[derive(Debug)]
@@ -121,8 +120,15 @@ pub struct HandshakeResponse<'a> {
 #[derive(Debug)]
 pub struct PacketCookieReply<'a> {
     pub receiver_idx: u32,
-    nonce: &'a [u8],
-    encrypted_cookie: &'a [u8],
+    /// The nonce and the sealed cookie, UNDIVIDED.
+    ///
+    /// Where they split is the suite's: the nonce is the cookie AEAD's length,
+    /// 24 under stock WireGuard and 16 under the deployed suite, and the
+    /// cookie is MAC-sized. None of that is knowable here, because a cookie
+    /// reply is routed by the receiver index it carries rather than by
+    /// anything suite-dependent, so the consumer splits it once it knows which
+    /// peer, and therefore which suite, it belongs to.
+    body: &'a [u8],
 }
 
 #[derive(Debug)]
@@ -224,15 +230,17 @@ impl Tunn {
                     encrypted_nothing: &src[eph..nothing],
                 })
             }
-            COOKIE_REPLY if src.len() == COOKIE_REPLY_SZ => {
-                /* The cookie reply carries no public key, so it is the same
-                 * length under every suite and cannot be routed by length. It
-                 * does not need to be: it is routed by receiver index to a
-                 * peer, which knows its own suite. */
+            COOKIE_REPLY if suite::any_cookie_reply_len(src.len()) => {
+                /* A cookie reply is routed by the receiver index it carries,
+                 * not by its length, which is just as well: its length is the
+                 * suite's now, 64 under stock WireGuard against 72 under the
+                 * deployed suite, where it used to be one constant for every
+                 * suite. The gate here is only that SOME served suite frames
+                 * a reply of this length; the exact check happens where the
+                 * suite is known. */
                 Packet::PacketCookieReply(PacketCookieReply {
                     receiver_idx: u32::from_le_bytes(src[4..8].try_into().unwrap()),
-                    nonce: &src[8..24],
-                    encrypted_cookie: &src[24..72],
+                    body: &src[8..],
                 })
             }
             DATA if src.len() >= DATA_OVERHEAD_SZ => Packet::PacketData(PacketData {
@@ -390,7 +398,10 @@ impl Tunn {
             return self.send_queued_packet(dst);
         }
 
-        let mut cookie = [0u8; COOKIE_REPLY_SZ];
+        /* Sized by the longest reply any served suite frames, and used to this
+         * suite's length. A single constant served while every suite framed 72
+         * bytes; stock frames 64 and SHA-384 frames 88. */
+        let mut cookie = [0u8; suite::MAX_COOKIE_REPLY_LEN];
         /* This tunnel's own handshake is the one any response would answer,
          * so the suite comes from it rather than from the datagram's length. */
         let packet = match self

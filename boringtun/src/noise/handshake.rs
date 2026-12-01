@@ -5,14 +5,12 @@ use super::{HandshakeInit, HandshakeResponse, PacketCookieReply};
 use crate::noise::errors::WireGuardError;
 use crate::noise::publickey::{PublicKey, MAX_PUBLIC_KEY_LEN};
 use crate::noise::session::Session;
-use crate::noise::suite::{self, Digest, Suite};
+use crate::noise::suite::{self, Digest, Suite, MAX_HASH_LEN};
 #[cfg(not(feature = "mock-instant"))]
 use crate::sleepyinstant::Instant;
 use digest::{FixedOutput, KeyInit};
-use crate::p256;
 use std::convert::TryInto;
 use std::time::{Duration, SystemTime};
-use wolfssl_wolfcrypt::aes::GCM;
 use wolfssl_wolfcrypt::hmac_mac::HmacSha256;
 
 #[cfg(feature = "mock-instant")]
@@ -222,7 +220,8 @@ pub struct Handshake {
 struct Cookies {
     last_mac1: Option<Digest>,
     index: u32,
-    write_cookie: Option<[u8; 32]>,
+    /// The cookie last received, which is MAC-sized and so not a fixed 32.
+    write_cookie: Option<Digest>,
 }
 
 #[derive(Debug)]
@@ -590,18 +589,26 @@ impl Handshake {
         let key = self.suite.hash(LABEL_COOKIE, &self.params.peer_static_public); // TODO: pre-compute
 
         let aad = &mac1[..];
-        let msg = packet.encrypted_cookie;
-        let (ciphertext, tag) = msg.split_at(msg.len() - 16);
-        let mut plaintext = vec![0u8; ciphertext.len()];
-        let mut gcm = GCM::new().map_err(|_| WireGuardError::InvalidAeadTag)?;
-        gcm.init(&key).map_err(|_| WireGuardError::InvalidAeadTag)?;
-        gcm.decrypt(ciphertext, &mut plaintext, packet.nonce, aad, tag)
-            .map_err(|_| WireGuardError::InvalidAeadTag)?;
 
-        let cookie = plaintext
-            .try_into()
-            .map_err(|_| WireGuardError::InvalidPacket)?;
-        self.cookies.write_cookie = Some(cookie);
+        /* The reply's own geometry comes from the suite: the nonce is the
+         * COOKIE aead's length, which is 24 under stock and 16 here, and the
+         * cookie is MAC-sized. The packet hands over the undivided tail
+         * because its split is not knowable until the suite is, and a reply
+         * framed for another suite is refused by this length check rather than
+         * mis-sliced. */
+        let (nonce, sealed) = packet
+            .body
+            .split_at_checked(self.suite.cookie_nonce_len)
+            .ok_or(WireGuardError::InvalidPacket)?;
+        if sealed.len() != self.suite.cookie_len() + self.suite.aead_overhead {
+            return Err(WireGuardError::InvalidPacket);
+        }
+
+        let mut plaintext = [0u8; MAX_HASH_LEN];
+        let cookie = &mut plaintext[..self.suite.cookie_len()];
+        self.suite.open_cookie(cookie, &key, nonce, sealed, aad)?;
+
+        self.cookies.write_cookie = Some(Digest::from_slice(cookie));
         Ok(())
     }
 
